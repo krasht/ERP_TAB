@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.95
+// @version      0.72.96
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.95';
+    const SELF_VERSION = '0.72.96';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -170,6 +170,8 @@
     const PROCESS_TYPE_LINE1 = '28';
     /** Статус «Завершено» — им ERP закрывает процесс. */
     const PROCESS_STATUS_DONE = '4';
+    // «Отклонено (Отказ)» — служебный статус ERP; в наших сценариях не
+    // используем: обращения должны закрываться как «Завершено».
     /** Промежуточный «В работе»: из «Новый» в «Завершено» напрямую нельзя. */
     const PROCESS_STATUS_WORK = '2';
 
@@ -210,8 +212,13 @@
     const PROCESS_THEME_TARIFFS = '5:';
     const PROCESS_REASON_SERVICE_ON = '502:';   // Тарифы и услуги Подключение услуги
     const PROCESS_REASON_SERVICE_OFF = '503:';  // Тарифы и услуги Отключение услуги
+    // «Консультация по ТП и услугам» — безопасная причина: закрытие обращения
+    // с ней не запускает действие ERP по услуге. Нужна, когда обращение
+    // закрывают вручную после отказа ERP (см. finishServiceAppeal).
+    const PROCESS_REASON_SERVICE_CONSULT = '504:';
     const PROCESS_PARAM_SERVICE = '620';
     const PROCESS_SERVICE_WHITE_IP = '1:';
+    const PROCESS_SERVICE_NONE = '0:';          // «значение не установлено»
 
     /*
      * «Загрузить Акт работ/ТМЦ/Фото» — параметр 85.
@@ -2053,6 +2060,48 @@
                 };
             }
             return { ok: true, requestId, message: '' };
+        },
+
+        /**
+         * Закрыть обращение «Тарифы и услуги» как «Завершено», когда ERP
+         * отказалась выполнить действие (нет цены услуги в тарифе, сервис
+         * открыт сегодня и т. п.).
+         *
+         * Прямой переход в «Завершено» с заполненными причиной 502/503 и
+         * услугой снова запускает действие ERP и опять падает с той же
+         * ошибкой. Поэтому сначала снимаем триггер: причина меняется на
+         * «Консультация по ТП и услугам» (504), услуга очищается. Только
+         * после этого обращение закрывается штатно — «Завершено», без
+         * «Отклонено», которое сбивает отчётность и выглядит как отказ.
+         *
+         * Действие в биллинге к этому моменту уже выполнено напрямую
+         * (changeIpDirect), поэтому терять в обращении нечего.
+         *
+         * Возвращает { ok, message }.
+         */
+        async finishServiceAppeal(processId, comment) {
+            const pid = String(processId || '');
+            if (!pid) return { ok: false, message: 'нет ID процесса' };
+
+            const reason = await this.setProcessParam(pid, PROCESS_PARAM_REASON, [PROCESS_REASON_SERVICE_CONSULT]);
+            if (!reason.ok) {
+                return {
+                    ok: false,
+                    message: 'не удалось снять триггер действия: ' + (reason.message || 'нет ответа'),
+                };
+            }
+            const service = await this.setProcessParam(pid, PROCESS_PARAM_SERVICE, [PROCESS_SERVICE_NONE]);
+            if (!service.ok) {
+                return {
+                    ok: false,
+                    message: 'не удалось очистить услугу: ' + (service.message || 'нет ответа'),
+                };
+            }
+
+            const closed = await this.closeProcess(pid, comment || 'Закрыто из вкладки «Для ТП»');
+            return closed.ok
+                ? { ok: true, message: '' }
+                : { ok: false, message: 'обращение #' + pid + ' не закрылось: ' + (closed.message || 'нет ответа') };
         },
 
         /**
@@ -9582,6 +9631,98 @@
         };
 
         /**
+         * Прямое изменение белого/серого IP в биллинге — старый способ.
+         *
+         * Резерв на случай, когда ERP не применяет обращение «Тарифы и услуги»:
+         * например, на договоре нет цены услуги в тарифе или сервис открыт
+         * сегодня. Тогда закрываем обращение как «Завершено» (сняв триггер
+         * действия) и делаем прежним способом, чтобы оператор не остался
+         * без результата.
+         *
+         * grey: true — вернуть на серый IP (закрыть белый сервис, создать
+         * сервис с серым адресом, снять услугу); false — выдать белый адрес.
+         */
+        const changeIpDirect = async (opts) => {
+            const o = opts || {};
+            const state = panel._tpWhiteIp || {};
+            const cid = o.cid || panel.dataset.contractId;
+            const grey = !!o.grey;
+            const isLegal = state.personType === 'legal';
+
+            const svcType = svcSel ? svcSel.value : (state.svcType || 'pppoe');
+            const isIpoe = svcType === 'ipoe';
+            const devEl = panel.querySelector('.tp-whiteip-device');
+            const deviceId = isIpoe
+                ? (devEl ? devEl.value : (state.ipoeDeviceId || ''))
+                : (state.pppoeDeviceId || (devEl ? devEl.value : ''));
+            if (!deviceId) {
+                return { ok: false, message: isIpoe ? 'Не найдено устройство BRAS-004' : 'Не найдена папка PPPoE' };
+            }
+
+            const macEl = panel.querySelector('.tp-whiteip-mac');
+            const macRaw = isIpoe ? ((macEl && macEl.value) || '').trim() : '';
+            const mac = normalizeMac(macRaw)
+                || normalizeMac((state.activeInet && state.activeInet.mac) || '');
+            if (isIpoe && !mac) {
+                return {
+                    ok: false,
+                    message: macRaw
+                        ? 'MAC должен содержать 12 hex-символов, например a4ba.7002.8a61'
+                        : 'Укажите MAC роутера',
+                };
+            }
+
+            // Адрес берём заново: список в форме мог устареть.
+            const cats = await ERP.freeIpList(cid, isIpoe ? 2 : 1).catch(() => []);
+            const pool = grey
+                ? (cats || []).filter((c) => !c.isWhite).flatMap((c) => c.ips)
+                    .filter((ip) => !isPublicIp(ip))
+                : (cats || []).filter((c) => c.isWhite).flatMap((c) => c.ips);
+            const addr = pool[0] || '';
+            if (!addr) {
+                return {
+                    ok: false,
+                    message: grey
+                        ? 'В сером пуле нет свободных адресов — освободите адрес в биллинге'
+                        : 'В белом пуле нет свободных адресов',
+                };
+            }
+
+            const closed = await closeActiveInetServices(cid)
+                .catch(() => ({ ok: false, message: 'Ошибка закрытия текущего сервиса.' }));
+            if (!closed.ok) return closed;
+
+            const made = await createInetService({
+                cid,
+                state,
+                isIpoe,
+                deviceId,
+                mac,
+                addr,
+                comment: grey ? 'Серый IP'
+                    : (isLegal ? 'Белый IP (юрлица)' : 'Белый IP'),
+            });
+            if (!made.ok) return made;
+            if (addrInput) addrInput.value = addr;
+
+            let note = '';
+            if (grey) {
+                const removed = await removePublicIpService(cid, isLegal);
+                if (!removed.ok) {
+                    note = ' · услугу отключить не удалось: ' + (removed.message || 'причина неизвестна');
+                } else if (state.npay) {
+                    note = ' · услуга отключена';
+                }
+            } else {
+                const added = await addPublicIpService(cid, isLegal);
+                note = added.ok
+                    ? ' · услуга ' + (added.message || 'подключена')
+                    : ' · услугу подключить не удалось: ' + (added.message || 'причина неизвестна');
+            }
+            return { ok: true, addr, note, grey };
+        };
+
+        /**
          * Дождаться, пока ERP применит действие из закрытого обращения.
          *
          * Обращение по услуге закрывается сразу, а биллинг ERP меняет следом:
@@ -9722,7 +9863,45 @@
 
                     const ap = await ERP.createServiceAppeal(cid, appealKind);
                     if (!ap.ok) {
-                        say('is-bad', ap.message);
+                        if (!ap.requestId) {
+                            say('is-bad', ap.message);
+                            btn.disabled = false;
+                            return;
+                        }
+                        /*
+                         * Обращение создано, но ERP отказалась применить
+                         * действие (например, «На тарифе договора нет цены
+                         * услуги «Публичный IP»» или «Сервис Inet открыт
+                         * сегодня»). Обращение закрываем как «Завершено»
+                         * (сняв триггер действия), чтобы не висело в очереди,
+                         * и делаем прежним прямым способом — оператор должен
+                         * получить результат.
+                         */
+                        const finished = await ERP.finishServiceAppeal(
+                            ap.requestId,
+                            'ERP не применила действие: ' + (ap.message || '')
+                        ).catch(() => null);
+                        say('is-warn', ap.message
+                            + (finished && finished.ok
+                                ? ' · обращение #' + ap.requestId + ' закрыто как «Завершено». '
+                                : ' · обращение #' + ap.requestId + ' закройте вручную. ')
+                            + 'Меняю IP напрямую, как раньше…');
+                        const direct = await changeIpDirect({
+                            cid,
+                            grey: appealKind === 'disconnect',
+                        });
+                        if (!direct.ok) {
+                            say('is-bad', direct.message);
+                            btn.disabled = false;
+                            return;
+                        }
+                        if (panel._tpPwdCache) panel._tpPwdCache.delete(cid);
+                        say('is-warn', (appealKind === 'connect'
+                            ? 'Белый IP подключён напрямую (обращение #' + ap.requestId + ' завершено)'
+                            : 'Абонент на сером IP напрямую (обращение #' + ap.requestId + ' завершено)')
+                            + (direct.note || '') + '.');
+                        refreshAfterIpChange(panel, appealKind === 'connect' ? 'white' : 'grey')
+                            .catch(() => {});
                         btn.disabled = false;
                         return;
                     }
