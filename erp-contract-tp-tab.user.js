@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.89
+// @version      0.72.90
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.89';
+    const SELF_VERSION = '0.72.90';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -14059,6 +14059,28 @@
 
         /* Кнопка отправки заблокирована — говорим почему, а не молчим */
         .tp-ls-btns button[disabled] { opacity: .55; cursor: default; }
+
+        /* Заглушка вместо формы заявки без абонента: доступ только у
+           разработчиков (тот же список, что у вкладки «Для ТП»). Цвета и
+           размеры — из переменных ERP, чтобы совпадать со светлой и тёмной темой. */
+        .tp-ls-dev { padding: 2px 0 4px; }
+        .tp-ls-dev-chip {
+            display: inline-block;
+            padding: 3px 9px; border-radius: 999px;
+            font-size: 11px; font-weight: 500;
+            color: var(--tp-pp-warn, #9a6400);
+            background: rgba(255,149,0,.14);
+        }
+        .tp-ls-dev-title {
+            margin: 9px 0 5px;
+            font-size: 13px; font-weight: 600;
+            color: var(--text-color, #1d1d1f);
+        }
+        .tp-ls-dev-text {
+            margin: 0;
+            font-size: 12px; line-height: 1.5;
+            color: var(--hint-color, rgba(29,29,31,.55));
+        }
     `;
 
     /** Вставка стилей панели процессов (один <style> на страницу). */
@@ -15337,7 +15359,15 @@
 
         const wrap = document.createElement('div');
         wrap.className = 'tp-ls-wrap';
-        wrap.innerHTML = `
+        /*
+         * Заявка без абонента — та же разработка, что и вкладка «Для ТП»:
+         * доступ у тех же трёх человек (TP_TAB_ALLOW). Остальным показываем
+         * кнопку с пометкой и заглушку вместо формы. Пока открыта заглушка,
+         * ни одного запроса не уходит: поиск адреса и карта здесь не подняты,
+         * а форма не собрана вовсе.
+         */
+        const allowed = tpAccessAllowed();
+        wrap.innerHTML = allowed ? `
             <button type="button" class="tp-ls-btn" title="Заявка на провис или перенос линии связи без абонента">
                 <span>Провис / перенос</span>
                 <i class="ti-angle-down"></i>
@@ -15384,6 +15414,20 @@
                     Адрес ищется по нашему техучёту; без него заявку создать нельзя,
                     если адрес указан.
                 </div>
+            </div>` : `
+            <button type="button" class="tp-ls-btn is-dev"
+                    title="Заявка на провис или перенос линии связи без абонента — в разработке">
+                <span>Провис / перенос (в разработке)</span>
+                <i class="ti-angle-down"></i>
+            </button>
+            <div class="tp-ls-drop" hidden>
+                <div class="tp-ls-head">Заявка без абонента</div>
+                <div class="tp-ls-dev">
+                    <span class="tp-ls-dev-chip">в разработке</span>
+                    <div class="tp-ls-dev-title">«Провис / перенос» ещё в разработке</div>
+                    <p class="tp-ls-dev-text">Заявки без абонента пока доступны только
+                        разработчикам. Если нужно в работе — обратитесь к Чугунову В.В.</p>
+                </div>
             </div>`;
 
         // Порядок в шапке: счётчики процессов, затем наша кнопка, затем
@@ -15393,8 +15437,54 @@
         else if (themeSwitch && themeSwitch.parentNode === right) right.insertBefore(wrap, themeSwitch);
         else right.appendChild(wrap);
 
-        procBindLineRequest(wrap);
+        if (allowed) procBindLineRequest(wrap);
+        else procBindLineRequestLocked(wrap);
         return wrap;
+    }
+
+    /**
+     * Клик вне поповера закрывает его.
+     *
+     * Слушатель один на документ: кнопка пересоздаётся при смене шапки, а
+     * обработчик живёт отдельно. Нужен обоим состояниям — и рабочей форме,
+     * и заглушке «в разработке».
+     */
+    function procEnsureLineOutsideClose() {
+        if (procLineDocHandler) return;
+        procLineDocHandler = (e) => {
+            const box = document.querySelector('.tp-ls-wrap');
+            if (!box || !box.classList.contains('is-open')) return;
+            if (e.target.closest && e.target.closest('.tp-ls-wrap')) return;
+            box.classList.remove('is-open');
+            const d = box.querySelector('.tp-ls-drop');
+            if (d) d.hidden = true;
+        };
+        document.addEventListener('mousedown', procLineDocHandler, true);
+    }
+
+    /**
+     * Заглушка вместо формы заявки без абонента: только открыть и закрыть.
+     *
+     * Ни полей, ни поиска адреса, ни карты — у пользователя без доступа
+     * вкладка не делает ни одного запроса к ERP.
+     */
+    function procBindLineRequestLocked(wrap) {
+        if (wrap.dataset.bound === '1') return;
+        wrap.dataset.bound = '1';
+
+        const btn = wrap.querySelector('.tp-ls-btn');
+        const drop = wrap.querySelector('.tp-ls-drop');
+        if (!btn || !drop) return;
+
+        btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const open = drop.hidden;
+            wrap.classList.toggle('is-open', open);
+            drop.hidden = !open;
+        });
+
+        procEnsureLineOutsideClose();
     }
 
     /**
@@ -15786,17 +15876,7 @@
 
         // Клик вне поповера закрывает его. Слушатель один на документ:
         // кнопка пересоздаётся при смене шапки, а обработчик живёт отдельно.
-        if (!procLineDocHandler) {
-            procLineDocHandler = (e) => {
-                const box = document.querySelector('.tp-ls-wrap');
-                if (!box || !box.classList.contains('is-open')) return;
-                if (e.target.closest && e.target.closest('.tp-ls-wrap')) return;
-                box.classList.remove('is-open');
-                const d = box.querySelector('.tp-ls-drop');
-                if (d) d.hidden = true;
-            };
-            document.addEventListener('mousedown', procLineDocHandler, true);
-        }
+        procEnsureLineOutsideClose();
 
         kinds.forEach((k) => {
             k.addEventListener('click', () => {
@@ -17602,6 +17682,15 @@
             allowed: tpAccessAllowed,
             name: tpProfileName,
             allow: TP_TAB_ALLOW,
+        },
+        // Пересобрать кнопку «Провис / перенос» из консоли (проверка доступа):
+        // __tpInfoTab.proc.remountLineRequest()
+        proc: {
+            remountLineRequest: () => {
+                const el = document.querySelector('.tp-ls-wrap');
+                if (el) el.remove();
+                try { procMountLineRequest(); } catch (e) { /* шапки нет */ }
+            },
         },
     };
 
