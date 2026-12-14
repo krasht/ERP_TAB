@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.100
+// @version      0.72.101
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.100';
+    const SELF_VERSION = '0.72.101';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -5210,11 +5210,12 @@
          *
          * Возвращает { id, typeId, type, mac, addr, deviceId } или null.
          */
-        async activeInetService(cid) {
+        async activeInetService(cid, opts) {
             const id = cid || this.contractId();
             if (!id) return null;
 
-            const data = await this.services(id).catch(() => ({ list: [] }));
+            const noCache = !!(opts && opts.noCache);
+            const data = await this.services(id, { noCache }).catch(() => ({ list: [] }));
             const active = (data.list || []).filter((s) =>
                 /IPoE|PPPoE/i.test(s.type || '') && isAliveService(s));
             if (!active.length) return null;
@@ -5230,7 +5231,8 @@
                 const html = await fetchText(
                     `/user/plugin/bgbilling/proto/inet.do?method=serviceGet`
                     + `&id=${encodeURIComponent(svc.id)}&contractId=${encodeURIComponent(id)}`
-                    + '&billingId=bill&moduleId=1'
+                    + '&billingId=bill&moduleId=1',
+                    { noCache }
                 );
                 const form = parseHtml(html).querySelector('form');
                 const val = (n) => {
@@ -9465,8 +9467,10 @@
         // Ждём применения в биллинге. Условие читает то же дерево сервисов,
         // что и блок «Белый IP», поэтому «данные пришли» означает именно то,
         // что увидит оператор.
+        // Читаем мимо кэша: waitForWhiteIpService уже мог прогреть кэш
+        // старым/промежуточным ответом, и второй опрос снова ждал бы TTL.
         await waitUntil(async () => {
-            const svc = await ERP.services(cid).catch(() => ({ list: [] }));
+            const svc = await ERP.services(cid, { noCache: true }).catch(() => ({ list: [] }));
             const active = (svc.list || []).filter((s) =>
                 /IPoE|PPPoE/i.test(s.type || '') && isAliveService(s));
 
@@ -9475,7 +9479,7 @@
                 const byName = active.some((s) => isPublicIp(
                     (String(s.name || '').match(/(\d{1,3}(?:\.\d{1,3}){3})/) || [])[1]));
                 if (byName) return true;
-                const inet = await ERP.activeInetService(cid).catch(() => null);
+                const inet = await ERP.activeInetService(cid, { noCache: true }).catch(() => null);
                 return !!(inet && isPublicIp(inet.addr));
             }
 
@@ -9484,7 +9488,7 @@
                 const byName = active.some((s) => isPublicIp(
                     (String(s.name || '').match(/(\d{1,3}(?:\.\d{1,3}){3})/) || [])[1]));
                 if (byName) return false;
-                const inet = await ERP.activeInetService(cid).catch(() => null);
+                const inet = await ERP.activeInetService(cid, { noCache: true }).catch(() => null);
                 return !(inet && isPublicIp(inet.addr));
             }
 
@@ -9805,6 +9809,12 @@
          * поэтому опрашиваем услугу «Публичный IP» (npay) и адрес активного
          * сервиса. Шаги нарастают: первые секунды — часто, дальше реже,
          * максимум ~60 секунд.
+         *
+         * Опрос идёт мимо кэша: serviceList/ serviceTree/serviceGet кэшируются
+         * на 90 с, и старый снимок, взятый до закрытия обращения, показывал
+         * прежнее состояние, хотя ERP уже применила услугу. Без noCache
+         * ожидание упиралось в 60 с и заканчивалось ложным «услуга не
+         * изменилась».
          */
         const waitForWhiteIpService = async (panel, wantConnected) => {
             const cid = panel.dataset.contractId;
@@ -9817,8 +9827,8 @@
                 if (wait > 0) await sleep(wait);
                 prev = steps[i];
                 try {
-                    const npay = await findPublicIpNpayService(cid, isLegal);
-                    const inet = await ERP.activeInetService(cid).catch(() => null);
+                    const npay = await findPublicIpNpayService(cid, isLegal, { noCache: true });
+                    const inet = await ERP.activeInetService(cid, { noCache: true }).catch(() => null);
                     const hasWhite = !!(inet && isPublicIp(inet.addr));
                     if (wantConnected ? (!!npay && hasWhite) : (!npay && !hasWhite)) return true;
                 } catch (e) { /* сеть моргнула — попробуем ещё раз */ }
@@ -11278,14 +11288,16 @@
      * Модуль «Абонентская плата» в BGBilling — это npay (moduleId=2).
      * Услуга «Публичный IP-адрес» имеет serviceId=72, для юрлица — 73.
      */
-    async function findPublicIpNpayService(cid, isLegal) {
+    async function findPublicIpNpayService(cid, isLegal, opts) {
         const id = cid || '';
         const want = isLegal ? '73' : '72';
         if (!id) return null;
+        const noCache = !!(opts && opts.noCache);
         try {
             const html = await fetchText(
                 `/user/plugin/bgbilling/proto/npay.do?billingId=bill&contractId=${encodeURIComponent(id)}`
-                + '&method=serviceList&moduleId=2'
+                + '&method=serviceList&moduleId=2',
+                { noCache }
             );
             const body = parseHtml(html);
             const rows = Array.from(body.querySelectorAll('table.data tr'));
