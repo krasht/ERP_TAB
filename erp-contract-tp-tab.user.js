@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.88
+// @version      0.72.89
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.88';
+    const SELF_VERSION = '0.72.89';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -40,6 +40,71 @@
     const panelIdFor = (contractId) => `${PANEL_ID_BASE}-${contractId || Date.now()}`;
     const PANEL_SEL = '[id^="' + PANEL_ID_BASE + '-"]';
     const TAB_TITLE = 'Для ТП';
+
+    /*
+     * Кому доступна вкладка.
+     *
+     * Вкладка ещё в разработке: данные договора видят только эти три человека.
+     * Остальные получают вкладку с пометкой «в разработке» и заглушку вместо
+     * данных — без единого запроса к ручкам договора (см. tpDevHtml и
+     * markTpBlocked).
+     *
+     * Сверяем по ФИО из шапки ERP (#head .profile): это единственное место, где
+     * ERP отдаёт текущего пользователя в разметке. Числовой ID в DOM есть
+     * только у собственного профиля (/user/profile#12), а исполнители
+     * в очередях приходят текстом без ID — поэтому ключ именно ФИО.
+     *
+     * ФИО должно совпадать с ERP целиком, «Фамилия Имя Отчество», иначе
+     * сотрудник потеряет доступ. Регистр, лишние пробелы и ё/е не важны — их
+     * нивелирует tpUserKey. Чтобы добавить или убрать человека, правьте этот
+     * список и выпускайте новую версию: список живёт в коде, а не в ERP.
+     */
+    const TP_TAB_ALLOW = Object.freeze([
+        'Чугунов Владимир Владимирович',
+        'Найдыш Александр Васильевич',
+        'Рябицкий Даниил Евгеньевич',
+    ]);
+
+    /**
+     * Ключ сравнения ФИО: без регистра, лишних пробелов, nbsp и разницы ё/е.
+     * «Чугунов  Владимир\u00a0Владимирович» и «чугунов владимир владимирович»
+     * дают один и тот же ключ.
+     */
+    function tpUserKey(text) {
+        return String(text == null ? '' : text)
+            .replace(/\u00a0/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase()
+            .replace(/ё/g, 'е');
+    }
+
+    const TP_TAB_ALLOW_KEYS = new Set(TP_TAB_ALLOW.map(tpUserKey));
+
+    /**
+     * ФИО текущего пользователя из шапки ERP.
+     *
+     * Селекторы идут от точного к общему: разметку шапки ERP может поменять,
+     * поэтому мест для поиска несколько. Пустая строка означает «пользователь
+     * не определён» (страница входа, разлогин) — в этом случае доступа нет,
+     * см. tpAccessAllowed.
+     */
+    function tpProfileName() {
+        const sels = ['#head .right a.profile', '#head .profile', '#head a.profile'];
+        for (let i = 0; i < sels.length; i += 1) {
+            const el = document.querySelector(sels[i]);
+            if (!el) continue;
+            const name = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (name) return name;
+        }
+        return '';
+    }
+
+    /** Доступна ли вкладка текущему пользователю. Fail closed: не знаем — нет. */
+    function tpAccessAllowed() {
+        const key = tpUserKey(tpProfileName());
+        return !!key && TP_TAB_ALLOW_KEYS.has(key);
+    }
 
     // Панели, по которым определяем контейнер вкладок карточки договора
     /** Находит панель «Для ТП» внутри конкретной карточки договора. */
@@ -5388,6 +5453,10 @@
            нет» стояли с разными отступами и кеглем в одной колонке. */
         .tp-empty { padding: 12px 0; color: var(--tp-fg3); font-size: 12.5px; }
         .tp-loading { color: var(--tp-fg3); padding: 24px; font-size: 13px; }
+        /* Заглушка вкладки: доступ к данным открыт только разработчикам. */
+        .tp-dev { max-width: 620px; }
+        .tp-dev-title { margin: 10px 0 6px; font-size: 14px; font-weight: 600; }
+        .tp-dev-text { margin: 0; color: var(--tp-fg2); font-size: 13px; line-height: 1.55; }
         .tp-err { color: var(--tp-red); padding: 10px 0; }
         .tp-wrap a { color: var(--tp-blue); text-decoration: none; }
         .tp-wrap a:hover { text-decoration: underline; }
@@ -12410,8 +12479,56 @@
         });
     }
 
+    /**
+     * Заглушка вместо данных для тех, кому доступ ещё не открыт.
+     * Разметка статична: ни ФИО, ни данных договора здесь нет.
+     */
+    function tpDevHtml() {
+        return '<div class="tp-wrap"><div class="tp-dev">'
+            + '<span class="tp-chip is-warn">в разработке</span>'
+            + '<div class="tp-dev-title">Вкладка «Для ТП» ещё в разработке</div>'
+            + '<p class="tp-dev-text">Данные договора на этой вкладке пока доступны только разработчикам. '
+            + 'Если вкладка нужна в работе — обратитесь к Чугунову В.В.</p>'
+            + '</div></div>';
+    }
+
+    /** Убирает кнопку «Обновить» у вкладки: у заблокированной её быть не должно. */
+    function removeTpTabRefresh(panel) {
+        if (!panel || !panel.id || !window.jQuery) return;
+        const $ = window.jQuery;
+        $('.ui-tabs-nav > li').filter((i, li) => {
+            const a = li.querySelector('a');
+            return a && (a.getAttribute('href') || '') === '#' + panel.id;
+        }).find('button.tp-refresh').remove();
+    }
+
+    /**
+     * Помечает панель как недоступную и показывает заглушку.
+     *
+     * dataset.tpBlocked — единственный признак, по которому applyContent
+     * отказывается собирать данные. Одна проверка закрывает все пути загрузки:
+     * кнопку «Обновить», показ вкладки, «Обновить» ERP, hashchange и ручной
+     * refresh из консоли. Повторный вызов дешёвый и ничего не перерисовывает.
+     */
+    function markTpBlocked(panel) {
+        if (!panel) return;
+        const wasBlocked = panel.dataset.tpBlocked === '1';
+        panel.dataset.tpBlocked = '1';
+        if (wasBlocked && panel.querySelector('.tp-dev')) return;
+        stopAutoRefresh(panel);
+        removeTpTabRefresh(panel);
+        panel.innerHTML = tpDevHtml();
+        panel._tpRenderedAt = Date.now();
+    }
+
     function applyContent(panel, html) {
         if (!panel) return;
+        // Доступ ограничен — данные не собираем вообще, даже если панель
+        // успела появиться от прежней версии скрипта.
+        if (panel.dataset.tpBlocked === '1') {
+            markTpBlocked(panel);
+            return Promise.resolve();
+        }
 
         // Новое поколение — своё у каждой панели.
         // Глобальный счётчик гасил ответы всех панелей, кроме последней перерисованной.
@@ -12475,10 +12592,30 @@
         contentBuilder = () => html;
     }
 
+    /**
+     * Подпись вкладки: у трёх сотрудников она прежняя, у остальных — с
+     * пометкой «в разработке».
+     *
+     * Нужна не только при создании: при переинъекции скрипта (обновление
+     * Tampermonkey без перезагрузки) прежняя <li> остаётся в разметке, а
+     * панель снимается — тогда вкладку не добавляют заново, и подпись могла
+     * бы остаться от прошлой версии.
+     */
+    function setTpTabLabel($box, panel, allowed) {
+        if (!$box || !panel || !panel.id) return;
+        const label = allowed ? TAB_TITLE : TAB_TITLE + ' (в разработке)';
+        const $a = $box.find('> .ui-tabs-nav > li > a').filter((i, a) => {
+            return (a.getAttribute('href') || '') === '#' + panel.id;
+        });
+        if ($a.length && $a.text() !== label) $a.text(label);
+    }
+
     function install() {
         if (typeof window.jQuery === 'undefined' || !window.jQuery.fn || !window.jQuery.fn.tabs) return false;
 
         const $ = window.jQuery;
+        // Кому вкладка доступна — считаем один раз на проход, а не на карточку.
+        const allowed = tpAccessAllowed();
 
         /*
          * Вкладку добавляем в каждую карточку договора отдельно:
@@ -12513,8 +12650,23 @@
             const panel = $box.find('> [id^="' + PANEL_ID_BASE + '-"]').get(0);
             const navLink = $box.find('> .ui-tabs-nav > li > a[href^="#' + PANEL_ID_BASE + '-"]').get(0);
 
-            // Вкладка уже есть — всё равно пробуем активировать (один раз на показ)
+            // Вкладка уже есть. Разрешённому пользователю — активируем (один раз
+            // на показ); остальным — гасим данные и держим заглушку, без
+            // автопереключения: попадать на пустую вкладку оператор не должен.
             if (panel && navLink) {
+                setTpTabLabel($box, panel, allowed);
+                if (!allowed) {
+                    markTpBlocked(panel);
+                    return;
+                }
+                // Доступ выдали без перезагрузки (переинъекция скрипта):
+                // возвращаем вкладке её обычное поведение.
+                if (panel.dataset.tpBlocked === '1') {
+                    delete panel.dataset.tpBlocked;
+                    mountTabRefresh($box, panel);
+                    bindRefresh($box);
+                    applyContent(panel, contentBuilder);
+                }
                 try { activateTpTab($box, panel); } catch (e) { /* старый jQuery UI */ }
                 return;
             }
@@ -12547,12 +12699,29 @@
 
                 if (!navLink) {
                     const activeBefore = $box.tabs('option', 'active');
-                    $box.tabs('add', '#' + target.id, TAB_TITLE);
+                    // Пометку «в разработке» видит только тот, кому доступ закрыт:
+                    // у трёх сотрудников подпись вкладки остаётся прежней.
+                    const label = allowed ? TAB_TITLE : TAB_TITLE + ' (в разработке)';
+                    $box.tabs('add', '#' + target.id, label);
                     // Возвращаем активную вкладку на прежнюю — наша только добавлена
                     if (typeof activeBefore === 'number' && activeBefore >= 0) {
                         try { $box.tabs('option', 'active', activeBefore); } catch (e) { /* старый jQuery UI */ }
                     }
                     target.style.display = 'none';
+                }
+
+                setTpTabLabel($box, target, allowed);
+
+                /*
+                 * Доступ ограничен: вкладка остаётся видимой, но показывает
+                 * заглушку. Ни кнопки обновления, ни bindRefresh, ни сборки
+                 * содержимого — вкладка не делает ни одного запроса к ERP
+                 * и не переключает на себя оператора при открытии договора.
+                 */
+                if (!allowed) {
+                    markTpBlocked(target);
+                    added = true;
+                    return;
                 }
 
                 // ERP рисует кнопку обновления только у вкладок с URL. Наша панель
@@ -17427,6 +17596,12 @@
         update: {
             version: SELF_VERSION,
             check: (force) => updateCheck(!!force),
+        },
+        // Проверка доступа из консоли: __tpInfoTab.access.allowed()
+        access: {
+            allowed: tpAccessAllowed,
+            name: tpProfileName,
+            allow: TP_TAB_ALLOW,
         },
     };
 
