@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.92
+// @version      0.72.93
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.92';
+    const SELF_VERSION = '0.72.93';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -882,6 +882,12 @@
         const src = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
         if (!src) return null;
         const houseRe = /^(?:д\.?\s*)?(\d[\wа-яА-ЯёЁ./-]*)$/i;
+        /*
+         * «3-й», «1-я», «2-е» — это порядковые числительные в названии улицы
+         * («3-й Звенигородский проезд»), а не номер дома. Без этой проверки
+         * запрос без дома разбирался как улица «Звенигородский проезд», дом «3-й».
+         */
+        const ordinal = (w) => /^\d+-(?:й|я|е|ый|ой|ая|ий)$/i.test(String(w || ''));
         const streetOf = (s) => String(s || '')
             .replace(/^(ул\.?|улица)\s*/i, '')
             .replace(/\s*-\s*$/, '')
@@ -897,7 +903,7 @@
             const parts = src.split(',').map((s) => s.trim()).filter(Boolean);
             const last = parts[parts.length - 1] || '';
             const m = last.match(houseRe);
-            if (m && parts.length >= 2) {
+            if (m && parts.length >= 2 && !ordinal(m[1])) {
                 let street = parts[parts.length - 2];
                 let city = parts.slice(0, -2).join(', ');
                 const dash = street.lastIndexOf(' - ');
@@ -911,7 +917,7 @@
         }
 
         const words = src.split(' ');
-        const isHouse = (w) => /^\d/.test(w || '');
+        const isHouse = (w) => /^\d/.test(w || '') && !ordinal(w);
         let house = '';
         let rest = [];
         if (words.length >= 2 && isHouse(words[words.length - 1])) {
@@ -933,6 +939,37 @@
         street = streetOf(street);
         if (!street) return null;
         return { street, house, city };
+    };
+
+    /*
+     * Служебные слова названий улиц.
+     *
+     * В справочнике ERP тип улицы часто не входит в название
+     * («3-й Звенигородский»), а абонент и оператор говорят «3-й Звенигородский
+     * проезд». Для сравнения названий эти слова отбрасываем с начала и конца.
+     */
+    const STREET_TYPE_WORDS = [
+        'ул', 'улица', 'проезд', 'переулок', 'пер', 'бульвар', 'б-р', 'шоссе',
+        'дорога', 'проспект', 'пр-т', 'пр-кт', 'пр', 'площадь', 'пл',
+        'набережная', 'наб', 'тупик', 'аллея', 'микрорайон', 'мкр',
+    ];
+
+    /**
+     * Ключ названия улицы: «3-й Звенигородский проезд» → «3-й звенигородский»,
+     * «ул. Южная» → «южная». По нему улица из речи абонента сравнивается
+     * с названием в справочнике ERP.
+     */
+    const streetTitleKey = (text) => {
+        const words = String(text == null ? '' : text)
+            .toLowerCase().replace(/ё/g, 'е')
+            .replace(/[.,;:]/g, ' ')
+            .replace(/\s+/g, ' ').trim()
+            .split(' ')
+            .filter(Boolean);
+        const isType = (w) => STREET_TYPE_WORDS.indexOf(w) >= 0;
+        while (words.length > 1 && isType(words[0])) words.shift();
+        while (words.length > 1 && isType(words[words.length - 1])) words.pop();
+        return words.join(' ');
     };
 
     /**
@@ -2311,6 +2348,10 @@
                 coords: o.coords,
                 building: o.buildingId ? { id: o.buildingId } : null,
             }, warnings);
+            // Названа только улица: параметр 20 заполнить нечем (ERP не хранит
+            // улицу без дома), адрес есть только в описании — говорим об этом
+            // в результате, чтобы оператор не считал параметры заполненными.
+            if (o.addressWarning) warnings.push(o.addressWarning);
 
             /*
              * Файлы — в корневое обращение: ERP передаёт вложения связанному
@@ -2709,8 +2750,11 @@
             for (const attempt of attempts) {
                 const res = await this.directoryList('streetSearch', { title: attempt.street });
                 if (!res.ok) continue;
-                const key = norm(attempt.street);
-                const exact = res.list.filter((s) => norm(s.title) === key);
+                const key = streetTitleKey(attempt.street);
+                if (!key) continue;
+                // Сравниваем без служебных слов: «… проезд» из речи абонента
+                // и «…» в справочнике — одна улица.
+                const exact = res.list.filter((s) => streetTitleKey(s.title) === key);
                 /*
                  * Сначала только точное название улицы. «Содержит» здесь опасно:
                  * на «Краснодар Южная» подстрока «Южная» совпала бы со всеми
@@ -2742,8 +2786,9 @@
                 for (const attempt of attempts) {
                     const res = await this.directoryList('streetSearch', { title: attempt.street });
                     if (!res.ok) continue;
-                    const key = norm(attempt.street);
-                    const loose = res.list.filter((s) => norm(s.title).indexOf(key) >= 0);
+                    const key = streetTitleKey(attempt.street);
+                    if (!key) continue;
+                    const loose = res.list.filter((s) => streetTitleKey(s.title).indexOf(key) >= 0);
                     if (!loose.length) continue;
                     const matched = loose
                         .map((s) => ({
@@ -2817,6 +2862,58 @@
                 list,
                 exact: exactRows.length > 0,
                 message: list.length ? '' : 'дома нет в адресном справочнике ERP',
+            };
+        },
+
+        /**
+         * Улица из адресного справочника ERP по строке БЕЗ номера дома.
+         *
+         * Нужна для заявки без абонента, когда названа только улица.
+         * Параметр 20 «Адрес» требует дом: ERP не сохраняет улицу без дома
+         * (проверено — parameterUpdate отвечает 500), поэтому такой адрес
+         * пишется в описание, а параметр «Адрес» остаётся пустым. Чтобы
+         * оператор не выдумывал дом, предлагаем выбрать улицу из справочника.
+         *
+         * Возвращает { ok, list: [{streetId, street, cityTitle}], message }.
+         */
+        async lookupStreetCandidates(query, opts) {
+            const limit = Math.max(1, Math.min(10, Number((opts && opts.limit) || 6)));
+            const src = String(query == null ? '' : query).replace(/\s+/g, ' ').trim();
+            if (!src) return { ok: false, list: [], message: 'пустая строка' };
+            if (parseAddressQuery(src)) {
+                return { ok: false, list: [], message: 'в строке указан номер дома' };
+            }
+            const key = streetTitleKey(src);
+            if (!key) return { ok: false, list: [], message: 'не разобрать улицу' };
+
+            // Справочник ищет нестрого, поэтому сначала как ввели, затем —
+            // без служебного слова типа улицы («… проезд» → «… »).
+            let res = await this.directoryList('streetSearch', { title: src });
+            let rows = res.ok ? res.list : [];
+            if (!rows.length) {
+                res = await this.directoryList('streetSearch', { title: key });
+                rows = res.ok ? res.list : [];
+            }
+
+            const seen = {};
+            const list = [];
+            rows.forEach((street) => {
+                if (streetTitleKey(street.title) !== key) return;
+                const id = String(street.id);
+                if (seen[id]) return;
+                seen[id] = true;
+                list.push({
+                    streetId: id,
+                    street: String(street.title || ''),
+                    cityTitle: String((street.addressCity && street.addressCity.title) || ''),
+                });
+            });
+            list.sort((a, b) => String(a.cityTitle).localeCompare(String(b.cityTitle))
+                || String(a.street).localeCompare(String(b.street)));
+            return {
+                ok: list.length > 0,
+                list: list.slice(0, limit),
+                message: list.length ? '' : 'улицы нет в адресном справочнике ERP',
             };
         },
 
@@ -16245,7 +16342,9 @@
                     Обращение создаётся без договора, заявитель — «Не абонент».
                     Адрес ищется по техучёту; если дома там нет — по адресному
                     справочнику ERP. Без проверки линий заявку можно создать,
-                    выбрав адрес из справочника.
+                    выбрав адрес из справочника. Если названа только улица —
+                    выберите её: адрес уйдёт в описание, параметр «Адрес»
+                    останется пустым.
                 </div>
             </div>` : `
             <button type="button" class="tp-ls-btn is-dev"
@@ -16388,7 +16487,10 @@
             const typed = addr ? addr.value.trim() : '';
             if (!typed) return true;
             if (!picked) return false;
-            if (picked.fromDirectory) return true;
+            // Адрес из справочника ERP или названа только улица: линии проверить
+            // нечем, но заявку создать можно — адрес уйдёт в параметры (дом)
+            // или в описание (только улица).
+            if (picked.fromDirectory || picked.streetOnly) return true;
             return !!(lines && (lines.cables || []).length);
         };
 
@@ -16647,8 +16749,54 @@
                 </button>`;
         };
 
+        /** Строка «улица без номера дома» в списке под полем адреса. */
+        const streetRowHtml = (row, i) => `<button type="button" class="tp-ls-pick-row is-dir" data-street="${i}">
+                    <span class="tp-ls-pick-title">${esc((row.cityTitle ? row.cityTitle + ' · ' : '') + row.street)}</span>
+                    <span class="tp-ls-pick-coord">дом не назван</span>
+                </button>`;
+
+        const bindStreetRows = (streetList) => {
+            if (!addrPick) return;
+            addrPick.querySelectorAll('.tp-ls-pick-row[data-street]').forEach((row) => {
+                row.addEventListener('click', () => {
+                    const r = streetList[Number(row.dataset.street)];
+                    if (!r) return;
+                    addrPick.hidden = true;
+                    pickStreetOnly(r);
+                });
+            });
+        };
+
+        /**
+         * Выбор «только улица»: дом не назван.
+         *
+         * ERP не хранит адрес без дома (параметр 20 требует дом — проверено,
+         * parameterUpdate отвечает 500), поэтому адрес уходит в описание
+         * заявки, а параметр «Адрес» остаётся пустым. Линии проверить нечем.
+         */
+        const pickStreetOnly = (row) => {
+            const label = (row.cityTitle ? row.cityTitle + ', ' : '') + row.street;
+            picked = {
+                streetOnly: true,
+                fromDirectory: true,
+                id: '',
+                title: '',
+                label,
+                lat: null,
+                lon: null,
+                resolved: null,
+            };
+            lines = null;
+            destroyMap();
+            if (addr) addr.value = label;
+            setVerdict('is-warn', 'Дом не назван. В параметр «Адрес» ничего не запишется — '
+                + 'ERP не хранит улицу без дома. Адрес уйдёт в описание заявки: '
+                + label + ' (дом не назван). Линии не проверяются.');
+            refreshSubmitState();
+        };
+
         /** Список найденных домов под полем адреса. */
-        const renderBuildings = (res, dir) => {
+        const renderBuildings = (res, dir, streets) => {
             if (!addrPick) return;
             if (!res.ok) {
                 addrPick.hidden = true;
@@ -16658,6 +16806,7 @@
             const list = res.buildings || [];
             const noCoords = res.noCoords || [];
             const dirList = (dir && dir.ok && Array.isArray(dir.list)) ? dir.list : [];
+            const streetList = (streets && streets.ok && Array.isArray(streets.list)) ? streets.list : [];
 
             /*
              * Дома без координат не рисуем как обычные: выбрать их нельзя
@@ -16673,6 +16822,25 @@
                 : '';
 
             if (!list.length) {
+                /*
+                 * Названа только улица (номера дома нет) — точного адреса
+                 * в техучёте не найти. Предлагаем выбрать улицу из справочника:
+                 * заявку создать можно, адрес уйдёт в описание, параметр
+                 * «Адрес» останется пустым (ERP не хранит улицу без дома).
+                 */
+                if (streetList.length) {
+                    addrPick.hidden = false;
+                    addrPick.innerHTML = noCoordsNote
+                        + '<div class="tp-ls-dir-head">Улица без номера дома:</div>'
+                        + streetList.map(streetRowHtml).join('');
+                    bindStreetRows(streetList);
+                    setVerdict('is-warn', 'Дом не назван — точного адреса в техучёте нет. '
+                        + 'Можно выбрать улицу: адрес уйдёт в описание, параметр «Адрес» '
+                        + 'останется пустым. Линии не проверяются.');
+                    refreshSubmitState();
+                    return;
+                }
+
                 /*
                  * Техучёт дома не знает — но адрес может быть заведён в
                  * справочнике ERP (его и показывает параметр 20). Показываем
@@ -16725,7 +16893,12 @@
             }
 
             addrPick.hidden = false;
-            addrPick.innerHTML = list.map((b, i) => `<button type="button" class="tp-ls-pick-row" data-idx="${i}">
+            const streetSection = streetList.length
+                ? '<div class="tp-ls-dir-head">Улица без номера дома:</div>'
+                    + streetList.map(streetRowHtml).join('')
+                : '';
+            addrPick.innerHTML = streetSection
+                + list.map((b, i) => `<button type="button" class="tp-ls-pick-row" data-idx="${i}">
                     <span class="tp-ls-pick-title">${esc(b.label || b.title)}</span>
                     <span class="tp-ls-pick-coord">${esc(Number(b.lat).toFixed(5))}, ${esc(Number(b.lon).toFixed(5))}</span>
                 </button>`).join('')
@@ -16734,7 +16907,8 @@
                     ? '<div class="tp-ls-pick-note">Показаны первые 50 — уточните адрес: добавьте номер дома или населённый пункт.</div>'
                     : '');
 
-            addrPick.querySelectorAll('.tp-ls-pick-row').forEach((row) => {
+            bindStreetRows(streetList);
+            addrPick.querySelectorAll('.tp-ls-pick-row[data-idx]').forEach((row) => {
                 row.addEventListener('click', () => {
                     const b = list[Number(row.dataset.idx)];
                     if (!b) return;
@@ -16744,7 +16918,10 @@
                 });
             });
 
-            setVerdict('', `Найдено домов: ${list.length}. Выберите нужный.`);
+            setVerdict('', streetList.length
+                ? `Найдено домов: ${list.length}. Выберите дом (линии проверятся) `
+                    + 'или улицу без дома (адрес уйдёт в описание).'
+                : `Найдено домов: ${list.length}. Выберите нужный.`);
             refreshSubmitState();
         };
 
@@ -16761,8 +16938,33 @@
             searchTimer = setTimeout(async () => {
                 const token = ++searchToken;
                 setVerdict('', 'Ищу адрес…');
+
+                /*
+                 * Номер дома в строке есть? Если нет — параллельно ищем улицу
+                 * в справочнике ERP: дом мог не называться вовсе, и тогда
+                 * заявку регистрируем с адресом в описании (параметр «Адрес»
+                 * ERP не хранит без дома).
+                 */
+                const hasHouse = !!parseAddressQuery(q);
+                const streetsPromise = hasHouse
+                    ? Promise.resolve(null)
+                    : ERP.lookupStreetCandidates(q).catch(() => null);
+
                 const res = await ERP.buildingSearch(q);
                 if (token !== searchToken) return; // устаревший ответ
+                const streets = await streetsPromise;
+                if (token !== searchToken) return;
+
+                // Дом не назван: показываем и дома техучёта (если нашлись),
+                // и варианты улицы без номера дома.
+                if (!hasHouse) {
+                    renderBuildings(
+                        res.ok ? res : { ok: true, buildings: [], noCoords: [], truncated: false },
+                        null,
+                        streets
+                    );
+                    return;
+                }
 
                 // Техучёт нашёл дома — обычный путь с проверкой линий.
                 if (res.ok && (res.buildings || []).length) {
@@ -16961,7 +17163,9 @@
                  * в addressTitle — по нему resolveAddress ищет дом
                  * в справочнике ERP.
                  */
-                const address = picked ? (picked.label || picked.title) : '';
+                const address = picked
+                    ? (picked.label || picked.title) + (picked.streetOnly ? ' (дом не назван)' : '')
+                    : '';
 
                 /*
                  * ФИО, телефон и адрес ERP отдельными параметрами не принимает
@@ -17003,6 +17207,11 @@
                         resolved: isDir
                             ? picked.resolved
                             : (picked && picked._tpResolved ? picked._tpResolved : null),
+                        // Названа только улица: параметр 20 заполнить нечем,
+                        // предупреждаем об этом в результате создания.
+                        addressWarning: picked && picked.streetOnly
+                            ? 'параметр «Адрес» не заполнен: названа только улица, адрес указан в описании'
+                            : '',
                     });
 
                     if (res.ok) {
