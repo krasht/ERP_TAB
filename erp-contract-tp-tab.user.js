@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.93
+// @version      0.72.94
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.93';
+    const SELF_VERSION = '0.72.94';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -2807,56 +2807,92 @@
                 return { ok: false, list: [], exact: false, message: 'улицы нет в адресном справочнике ERP' };
             }
 
+            /*
+             * Точный дом ищем по ВСЕМ найденным улицам, а не по первым
+             * пятнадцати. Запрос с фильтром house отдаёт маленький ответ
+             * (только дома с таким префиксом), поэтому 135 улиц «Почтовая»
+             * проверяются примерно за 0,2 с. Раньше из-за лимита в 15 улиц
+             * не находился дом 97/1: нужная улица (Новотитаровская) была
+             * далеко за пределами первой пятнадцатки.
+             */
+            const scanStreets = streets.slice(0, 400);
             const exactRows = [];
+            {
+                let next = 0;
+                const worker = async () => {
+                    while (next < scanStreets.length && exactRows.length < limit) {
+                        const street = scanStreets[next++];
+                        const housesRes = await this.directoryList('houseSearch', {
+                            streetId: String(street.id),
+                            house: parsed.house,
+                        });
+                        if (!housesRes.ok || exactRows.length >= limit) continue;
+                        const house = housesRes.list.find((h) => houseKey(h.houseAndFrac) === wantHouse);
+                        if (!house) continue;
+                        exactRows.push({
+                            // ok: true — строка сразу годится как resolved для
+                            // записи в параметр 20 (applyProcessAddress проверяет ok).
+                            ok: true,
+                            streetId: String(street.id),
+                            houseId: String(house.id),
+                            street: String(street.title || ''),
+                            house: String(house.houseAndFrac || ''),
+                            cityTitle: String((street.addressCity && street.addressCity.title) || ''),
+                            postIndex: String(house.postIndex || ''),
+                            nearest: false,
+                            wantedHouse: parsed.house,
+                            pickedHouse: String(house.houseAndFrac || ''),
+                        });
+                    }
+                };
+                await Promise.all([worker(), worker(), worker(), worker(), worker(), worker()]);
+            }
+
+            // Точного дома нигде нет — показываем ближайшие. Для этого нужен
+            // полный список домов улицы, поэтому смотрим первые 15 улиц.
             const nearRows = [];
-            for (const street of streets.slice(0, 15)) {
-                const housesRes = await this.directoryList('houseSearch', {
-                    streetId: String(street.id),
-                });
-                if (!housesRes.ok) continue;
-                const cityTitle = String((street.addressCity && street.addressCity.title) || '');
-                const house = housesRes.list.find((h) => houseKey(h.houseAndFrac) === wantHouse);
-                if (house) {
-                    exactRows.push({
-                        // ok: true — строка сразу годится как resolved для
-                        // записи в параметр 20 (applyProcessAddress проверяет ok).
-                        ok: true,
-                        streetId: String(street.id),
-                        houseId: String(house.id),
-                        street: String(street.title || ''),
-                        house: String(house.houseAndFrac || ''),
-                        cityTitle,
-                        postIndex: String(house.postIndex || ''),
-                        nearest: false,
-                        wantedHouse: parsed.house,
-                        pickedHouse: String(house.houseAndFrac || ''),
-                    });
-                } else {
-                    const near = nearestHouse(housesRes.list, parsed.house);
-                    if (near) {
+            if (!exactRows.length && scanStreets.length) {
+                const nearestStreets = scanStreets.slice(0, 15);
+                let next = 0;
+                const worker = async () => {
+                    while (next < nearestStreets.length) {
+                        const street = nearestStreets[next++];
+                        const housesRes = await this.directoryList('houseSearch', {
+                            streetId: String(street.id),
+                        });
+                        if (!housesRes.ok) continue;
+                        const near = nearestHouse(housesRes.list, parsed.house);
+                        if (!near) continue;
                         nearRows.push({
                             ok: true,
                             streetId: String(street.id),
                             houseId: String(near.item.id),
                             street: String(street.title || ''),
                             house: String(near.item.houseAndFrac || ''),
-                            cityTitle,
+                            cityTitle: String((street.addressCity && street.addressCity.title) || ''),
                             postIndex: String(near.item.postIndex || ''),
                             nearest: true,
                             wantedHouse: parsed.house,
                             pickedHouse: String(near.item.houseAndFrac || ''),
                         });
                     }
-                }
-                if (exactRows.length >= limit) break;
+                };
+                await Promise.all([worker(), worker(), worker(), worker(), worker(), worker()]);
             }
 
             // Точные совпадения важнее ближайших: если дом есть хотя бы в одном
             // городе, ближайшие дома других городов оператору не показываем.
-            const list = (exactRows.length ? exactRows : nearRows)
-                .slice(0, limit)
-                .sort((a, b) => String(a.cityTitle).localeCompare(String(b.cityTitle))
-                    || String(a.house).localeCompare(String(b.house)));
+            const source = exactRows.length ? exactRows : nearRows;
+            source.sort((a, b) => {
+                if (a.nearest && b.nearest) {
+                    const da = Math.abs(houseNumber(a.house) - houseNumber(parsed.house));
+                    const db = Math.abs(houseNumber(b.house) - houseNumber(parsed.house));
+                    if (da !== db) return da - db;
+                }
+                return String(a.cityTitle).localeCompare(String(b.cityTitle))
+                    || String(a.house).localeCompare(String(b.house));
+            });
+            const list = source.slice(0, limit);
             return {
                 ok: list.length > 0,
                 list,
@@ -16749,6 +16785,18 @@
                 </button>`;
         };
 
+        const bindDirRows = (dirList) => {
+            if (!addrPick) return;
+            addrPick.querySelectorAll('.tp-ls-pick-row[data-dir]').forEach((row) => {
+                row.addEventListener('click', () => {
+                    const r = dirList[Number(row.dataset.dir)];
+                    if (!r) return;
+                    addrPick.hidden = true;
+                    pickDirectoryAddress(r);
+                });
+            });
+        };
+
         /** Строка «улица без номера дома» в списке под полем адреса. */
         const streetRowHtml = (row, i) => `<button type="button" class="tp-ls-pick-row is-dir" data-street="${i}">
                     <span class="tp-ls-pick-title">${esc((row.cityTitle ? row.cityTitle + ' · ' : '') + row.street)}</span>
@@ -16856,14 +16904,7 @@
                             : 'Дома нет ни в техучёте, ни в адреске — ближайшие дома:')
                         + '</div>'
                         + dirList.map(dirRowHtml).join('');
-                    addrPick.querySelectorAll('.tp-ls-pick-row.is-dir').forEach((row) => {
-                        row.addEventListener('click', () => {
-                            const r = dirList[Number(row.dataset.dir)];
-                            if (!r) return;
-                            addrPick.hidden = true;
-                            pickDirectoryAddress(r);
-                        });
-                    });
+                    bindDirRows(dirList);
                     setVerdict('is-warn', noCoords.length
                         ? 'В техучёте дом есть, но без координат. В справочнике ERP адрес найден — '
                             + 'выберите его, заявку создать можно.'
@@ -16897,7 +16938,18 @@
                 ? '<div class="tp-ls-dir-head">Улица без номера дома:</div>'
                     + streetList.map(streetRowHtml).join('')
                 : '';
-            addrPick.innerHTML = streetSection
+            // Точного дома в техучёте нет, но адрес есть в справочнике ERP:
+            // показываем его ВЫШЕ похожих домов техучёта, иначе оператор
+            // выберет похожий номер (97/1 → 297/1) и уедет не туда.
+            const dirSection = dirList.length
+                ? '<div class="tp-ls-dir-head">'
+                    + (dir && dir.exact
+                        ? 'Точный адрес из справочника ERP:'
+                        : 'Точного дома нет — ближайшие дома из справочника ERP:')
+                    + '</div>'
+                    + dirList.map(dirRowHtml).join('')
+                : '';
+            addrPick.innerHTML = streetSection + dirSection
                 + list.map((b, i) => `<button type="button" class="tp-ls-pick-row" data-idx="${i}">
                     <span class="tp-ls-pick-title">${esc(b.label || b.title)}</span>
                     <span class="tp-ls-pick-coord">${esc(Number(b.lat).toFixed(5))}, ${esc(Number(b.lon).toFixed(5))}</span>
@@ -16908,6 +16960,7 @@
                     : '');
 
             bindStreetRows(streetList);
+            bindDirRows(dirList);
             addrPick.querySelectorAll('.tp-ls-pick-row[data-idx]').forEach((row) => {
                 row.addEventListener('click', () => {
                     const b = list[Number(row.dataset.idx)];
@@ -16918,10 +16971,24 @@
                 });
             });
 
-            setVerdict('', streetList.length
-                ? `Найдено домов: ${list.length}. Выберите дом (линии проверятся) `
-                    + 'или улицу без дома (адрес уйдёт в описание).'
-                : `Найдено домов: ${list.length}. Выберите нужный.`);
+            if (dirList.length) {
+                setVerdict('is-warn', dir && dir.exact
+                    ? 'В техучёте точного дома нет. В справочнике ERP адрес есть — '
+                        + 'выберите его (без проверки линий) или похожий дом из техучёта.'
+                    : 'Точного дома нет ни в техучёте, ни в адреске. '
+                        + 'Выберите ближайший адрес из справочника (без проверки линий) '
+                        + 'или похожий дом из техучёта.');
+            } else if (dir && !dir.ok && dir.message) {
+                // Техучёт дал только похожие дома, а в адреске точного нет:
+                // оператор должен понимать, что номер, возможно, ошибочный.
+                setVerdict('is-warn', 'Точного дома не нашлось: ' + dir.message
+                    + '. Ниже похожие дома из техучёта — проверьте номер дома.');
+            } else if (streetList.length) {
+                setVerdict('', `Найдено домов: ${list.length}. Выберите дом (линии проверятся) `
+                    + 'или улицу без дома (адрес уйдёт в описание).');
+            } else {
+                setVerdict('', `Найдено домов: ${list.length}. Выберите нужный.`);
+            }
             refreshSubmitState();
         };
 
@@ -16966,25 +17033,31 @@
                     return;
                 }
 
-                // Техучёт нашёл дома — обычный путь с проверкой линий.
-                if (res.ok && (res.buildings || []).length) {
+                /*
+                 * Дом назван. Если в техучёте есть ровно этот дом — обычный
+                 * путь с проверкой линий. Если нет — техучёт мог отдать
+                 * ПОХОЖИЙ дом (на «Почтовая 97/1» он находит «297/1»):
+                 * показывать только его нельзя, оператор выберет не тот
+                 * адрес. Спрашиваем справочник ERP и показываем его варианты
+                 * вместе с похожими домами техучёта.
+                 */
+                const parsed = parseAddressQuery(q);
+                const wantHouseKey = parsed ? houseKey(parsed.house) : '';
+                const techExact = res.ok && (res.buildings || []).some((b) => {
+                    const title = ERP.parseBuildingTitle(b.title);
+                    return houseKey(title.house) === wantHouseKey;
+                });
+                if (techExact) {
                     renderBuildings(res);
                     return;
                 }
 
-                /*
-                 * Дома в техучёте нет. Адрес может быть заведён только
-                 * в справочнике ERP — тогда заявку всё равно можно создать,
-                 * просто без проверки линий. Спрашиваем справочник и
-                 * показываем его варианты вторым списком.
-                 */
                 const dir = await ERP.lookupDirectoryCandidates(q).catch(() => null);
                 if (token !== searchToken) return;
-                if (!res.ok && (!dir || !dir.ok)) {
-                    renderBuildings(res);
-                    return;
-                }
-                renderBuildings(res.ok ? res : { ok: true, buildings: [], noCoords: [], truncated: false }, dir);
+                renderBuildings(
+                    res.ok ? res : { ok: true, buildings: [], noCoords: [], truncated: false },
+                    dir
+                );
             }, 400);
         };
 
