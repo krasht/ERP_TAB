@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.90
+// @version      0.72.91
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.90';
+    const SELF_VERSION = '0.72.91';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -166,7 +166,7 @@
      * уходит и обращение тут же закрывается.
      */
 
-    /** Процесс «1 Линия / Обращение абонента» — его ID типа в этой базе. */
+    /** Обращение «Контактный центр / Обращение абонента АО и ТП» — ID типа в этой базе. */
     const PROCESS_TYPE_LINE1 = '28';
     /** Статус «Завершено» — им ERP закрывает процесс. */
     const PROCESS_STATUS_DONE = '4';
@@ -230,11 +230,21 @@
      *
      * Куда пишем точку дома из техучёта. Параметр 20 «Адрес» — справочник
      * ERP со streetId/houseId, и дома из техучёта там может не быть вовсе
-     * (на Южной 195 в справочнике 26 домов, а 195-го нет). Координаты же
-     * приходят из техучёта всегда, когда дом найден, поэтому это надёжное
-     * «доп поле».
+     * (техучёт шире справочника). Координаты же приходят из техучёта всегда,
+     * когда дом найден, поэтому это надёжное «доп поле». У обращения типа 28
+     * параметра 152 нет — пишем только в заявку эксплуатации (182/183).
      */
     const PROCESS_PARAM_COORDS = '152';
+
+    /*
+     * «Адрес» — параметр 20 процесса.
+     *
+     * Принимает только пару streetId/houseId из справочника ERP: на свободный
+     * текст отвечает «Не удалось найти дом с таким номером». Поэтому адрес
+     * сначала переводится в эту пару (resolveAddressParts), а если точного
+     * дома в справочнике нет — берётся ближайший дом той же улицы.
+     */
+    const PROCESS_PARAM_ADDRESS = '20';
 
     /**
      * Адреса, с которых ERP умеет отправлять письма (typeId сообщения).
@@ -805,6 +815,166 @@
         const tail = parts.slice(2).join(', ');
         return tail ? head.concat(tail).join(', ') : head.join(', ');
     };
+
+    /*
+     * ---- адреса: разбор и сравнение --------------------------------------
+     *
+     * Адрес приходит из двух источников, и форматы у них разные:
+     *   • договор (billing, параметр 41) — «350055, тер. СНТ Изобильное
+     *     (Знаменский), Земляничная, д. 63, 1 эт.»: индекс, населённый пункт,
+     *     улица, дом, этаж;
+     *   • техучёт (Userside) — «, , Изобильное (п Знаменский), , Земляничная, 63»:
+     *     пустые поля между запятыми, значимых частей три — город, улица, дом.
+     * Поэтому разбор у них разный, а сравнение общее: перед записью в параметр
+     * 20 адрес любого вида приводится к паре streetId/houseId справочника ERP
+     * (resolveAddressParts).
+     */
+
+    /**
+     * Разбор адреса договора (параметр 41 «Адрес подключения»).
+     *
+     * Возвращает { ok, postIndex, settlement, street, house, message }.
+     * Города в этом формате может не быть — тогда settlement пустой, а улица
+     * всё равно определится по позиции перед домом.
+     */
+    const parseBillingAddress = (text) => {
+        const src = String(text == null ? '' : text);
+        const parts = src.split(',').map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
+        if (!parts.length) return { ok: false, message: 'адрес пуст' };
+
+        let start = 0;
+        let postIndex = '';
+        if (/^\d{6}$/.test(parts[0])) {
+            postIndex = parts[0];
+            start = 1;
+        }
+
+        // Дом — сегмент «д. 63» / «дом 63». После него могут идти «кв.»,
+        // «эт.», «оф.», «пом.» — их просто не смотрим.
+        let houseIdx = -1;
+        for (let i = start; i < parts.length; i += 1) {
+            if (/^(д\.?|дом)\s*/i.test(parts[i])) { houseIdx = i; break; }
+        }
+        if (houseIdx < 0) {
+            return { ok: false, message: 'не удалось разобрать адрес: ' + src };
+        }
+
+        const house = parts[houseIdx].replace(/^(д\.?|дом)\s*/i, '').trim();
+        const street = houseIdx - 1 >= start ? parts[houseIdx - 1] : '';
+        const settlement = houseIdx - 2 >= start ? parts[houseIdx - 2] : '';
+        if (!house || !street) {
+            return { ok: false, message: 'не удалось разобрать адрес: ' + src };
+        }
+        return { ok: true, postIndex, settlement, street, house, message: '' };
+    };
+
+    /**
+     * Ключ сравнения номера дома: «15 к. А», «15к.А», «15КА» → «15ка».
+     * Без него «15к.А» из договора не совпадает с «15к.А» из справочника.
+     */
+    const houseKey = (s) => String(s == null ? '' : s)
+        .toLowerCase()
+        .replace(/ё/g, 'е')
+        .replace(/[\s.]+/g, '')
+        .replace(/^дом/, '');
+
+    /** Целая часть номера дома: «185/3» → 185, «9А» → 9. Для «ближайшего». */
+    const houseNumber = (s) => {
+        const m = String(s == null ? '' : s).match(/\d+/);
+        return m ? parseInt(m[0], 10) : NaN;
+    };
+
+    /**
+     * Ближайший дом к искомому по номеру.
+     *
+     * Сравниваем целые части: 194, 195/1, 196 — для «195» ближайший 195/1
+     * (дистанция 0), иначе меньший номер. Литеры и дроби при равной дистанции
+     * решают по ключу — детерминированно, без «случайного» дома.
+     */
+    const nearestHouse = (list, wanted) => {
+        const wantNum = houseNumber(wanted);
+        if (!Number.isFinite(wantNum) || !Array.isArray(list) || !list.length) return null;
+
+        let best = null;
+        list.forEach((item) => {
+            const house = String((item && item.houseAndFrac) || '');
+            const num = houseNumber(house);
+            if (!Number.isFinite(num)) return;
+            const row = {
+                item,
+                dist: Math.abs(num - wantNum),
+                sameInt: num === wantNum ? 0 : 1,
+                num,
+                key: houseKey(house),
+            };
+            if (!best
+                || row.dist < best.dist
+                || (row.dist === best.dist && row.sameInt < best.sameInt)
+                || (row.dist === best.dist && row.sameInt === best.sameInt && row.num < best.num)
+                || (row.dist === best.dist && row.sameInt === best.sameInt && row.num === best.num
+                    && row.key < best.key)) {
+                best = row;
+            }
+        });
+        return best ? { item: best.item, distance: best.dist } : null;
+    };
+
+    /** Служебные слова населённых пунктов — при сравнении городов не значимы. */
+    const CITY_STOP = [
+        'тер', 'снт', 'днт', 'п', 'пос', 'поселок', 'р-н', 'район', 'г', 'город',
+        'х', 'хутор', 'ст-ца', 'станица', 'им', 'имени', 'жилой', 'массив',
+        'д', 'дом', 'ул', 'улица', 'кв', 'мкр', 'микрорайон', 'село', 'с',
+        'рп', 'пгт', 'аул', 'старый', 'новый',
+    ];
+
+    /** Значимые слова названия населённого пункта. */
+    const cityTokens = (title) => String(title == null ? '' : title)
+        .toLowerCase()
+        .replace(/ё/g, 'е')
+        .replace(/[^a-zа-я0-9-]+/g, ' ')
+        .split(' ')
+        .map((s) => s.replace(/^-+|-+$/g, ''))
+        .filter((s) => s && s.length >= 2 && !/^\d+$/.test(s) && CITY_STOP.indexOf(s) < 0);
+
+    /**
+     * Насколько город из справочника похож на подсказку (город договора
+     * или техучёта).
+     *
+     * Сравнивать вхождением строки нельзя: «Изобильное (п Знаменский)» и
+     * «тер. СНТ Изобильное (Знаменский)» не являются подстроками друг друга,
+     * хотя это один и тот же населённый пункт. Поэтому: точное совпадение —
+     * 100, вхождение — 50, совпадение первого значимого слова — 20 + 5 за
+     * каждое общее слово. Ноль означает «не тот город»: совпадение хвоста
+     * названия без первого слова («Химик (п Знаменский)» и «Изобильное
+     * (Знаменский)» — общее только «Знаменский») городом не считаем.
+     */
+    const cityScore = (erpCity, hintCity) => {
+        const norm = (s) => String(s == null ? '' : s)
+            .replace(/\s+/g, ' ').trim().toLowerCase().replace(/ё/g, 'е');
+        const a = norm(erpCity);
+        const b = norm(hintCity);
+        if (!b) return 1;          // подсказки нет — подходит любой город
+        if (!a) return 0;
+        if (a === b) return 100;
+        if (a.indexOf(b) >= 0 || b.indexOf(a) >= 0) return 50;
+
+        const ta = cityTokens(a);
+        const tb = cityTokens(b);
+        if (!ta.length || !tb.length) return 0;
+        if (ta[0] !== tb[0]) return 0;
+        const common = ta.filter((t) => tb.indexOf(t) >= 0);
+        return 20 + common.length * 5;
+    };
+
+    /*
+     * Кэш разобранных адресов.
+     *
+     * Форма проверяет адрес при открытии, отправка — ещё раз. Справочник
+     * меняется раз в день, поэтому пять минут кэша экономят два одинаковых
+     * похода в ERP на каждую заявку.
+     */
+    const ADDR_RESOLVE_CACHE = new Map();
+    const ADDR_RESOLVE_TTL_MS = 5 * 60 * 1000;
 
     const postForm = (url, data) => {
         const body = new URLSearchParams(data).toString();
@@ -1770,22 +1940,30 @@
         /**
          * Заявка «Перенос линий связи» или «Провис ВОЛС» одним действием.
          *
-         * Три шага, в этом порядке:
-         *   1) обращение «1 Линия / Обращение абонента» (тип 28);
+         * Четыре шага, в этом порядке:
+         *   1) обращение «Контактный центр / Обращение абонента АО и ТП» (28);
          *   2) тема «Интернет» (592) и причина в списке 593 (117 или 118);
-         *   3) связанный процесс эксплуатации (182 или 183).
+         *   3) адрес из договора (параметр 41 «Адрес подключения») — в параметр
+         *      20 обращения и дочерней заявки, координаты — в дочернюю;
+         *   4) связанный процесс эксплуатации (182 или 183).
+         *
+         * Адрес ищется параллельно с темой и причиной: справочник ERP
+         * отвечает несколькими запросами, и держать оператора лишнюю секунду
+         * незачем. В параметр 20 пишется только пара streetId/houseId — если
+         * точного дома в справочнике нет, будет ближайший дом улицы и
+         * предупреждение оператору; настоящий адрес остаётся в описании.
          *
          * Обращение НЕ закрываем: по договорённости с поддержкой его закрывает
          * их доработка. И создаём новое даже при наличии открытого — так же
          * договорились.
          *
-         * Ошибку на шагах 2–3 не превращаем в исключение: обращение уже
+         * Ошибку на шагах 2–4 не превращаем в исключение: обращение уже
          * существует, и оператору важно знать его номер, чтобы не заводить
          * второе вручную. Поэтому возвращаем ok:false вместе с requestId.
          */
         async createLineRequest(cid, kind, opts) {
             const id = cid || this.contractId();
-            if (!id) return { ok: false, requestId: '', linkedId: '', message: 'Нет ID договора' };
+            if (!id) return { ok: false, requestId: '', linkedId: '', message: 'Нет ID договора', warnings: [] };
 
             const o = opts || {};
             const description = String(o.description || '').trim();
@@ -1816,6 +1994,13 @@
 
             const requestId = created.id;
 
+            // Адрес разрешаем параллельно с темой и причиной: форма могла
+            // проверить его заранее (o.address), тогда справочник уже прочитан.
+            const addressPromise = (o.address
+                ? Promise.resolve(o.address)
+                : this.resolveContractAddress(id)
+            ).catch((e) => ({ ok: false, resolved: null, message: (e && e.message) || String(e) }));
+
             // Причина зависит от темы, поэтому сначала пишем тему.
             const theme = await this.setProcessParam(requestId, PROCESS_PARAM_THEME, [PROCESS_THEME_INTERNET]);
             if (!theme.ok) {
@@ -1840,15 +2025,35 @@
             }
 
             const linked = await this.linkProcess(requestId, typeId);
+            const address = await addressPromise;
+            const warnings = [];
+
             if (!linked.ok) {
+                // Привязка не удалась, но обращение уже существует: адрес
+                // в него всё равно пишем, чтобы в карточке было куда ехать.
+                if (address.resolved) {
+                    const rootAddr = await this.setProcessAddress(requestId, address.resolved);
+                    if (!rootAddr.ok) {
+                        warnings.push(`адрес в обращении #${requestId} не записался: ${rootAddr.message || 'нет ответа'}`);
+                    }
+                    if (address.building && address.building.id) {
+                        await this.buildingSelect(requestId, address.building.id).catch(() => null);
+                    }
+                } else if (address.message) {
+                    warnings.push(address.message);
+                }
                 return {
                     ok: false,
                     requestId,
                     linkedId: '',
                     message: `обращение #${requestId} создано с причиной «${label}», но связанный процесс не привязался: ${linked.message}`,
-                    warnings: [],
+                    warnings,
                 };
             }
+
+            // Параметр 20 — в обращение и дочернюю, координаты 152 — в дочернюю
+            // (у типа 28 параметра нет), дом техучёта — привязать к обращению.
+            await this.applyProcessAddress(requestId, linked.id, address, warnings);
 
             /*
              * Файлы — только в обращение.
@@ -1862,7 +2067,6 @@
              * в очереди. Возвращаем предупреждения — иначе оператор решит,
              * что не вышло ничего, и заведёт вторую.
              */
-            const warnings = [];
             for (const file of files) {
                 const up = await this.uploadProcessFile(requestId, file);
                 if (!up.ok) {
@@ -1932,8 +2136,10 @@
          * только описание, а заявка в очереди эксплуатации без причины
          * и адреса бесполезна.
          *
-         * Адрес — свободным текстом (параметр 20 — справочник со streetId/
-         * houseId; без резолва дом не привяжется, поэтому не трогаем его).
+         * Адрес — из выбранного дома техучёта: параметр 20 в оба процесса,
+         * координаты 152 в дочерний (у типа 28 его нет), дом — привязкой
+         * к обращению. Если точного дома нет в справочнике ERP, пишется
+         * ближайший дом улицы и оператор получает предупреждение.
          */
         async createStandaloneLineRequest(kind, opts) {
             const o = opts || {};
@@ -2015,58 +2221,29 @@
             }
 
             /*
-             * 6) Адрес из техучёта: параметр 20, координаты, привязка дома.
+             * 6) Адрес из техучёта: параметр 20 в обращение и дочернюю,
+             * координаты и привязка дома.
              *
-             * Параметр 20 «Адрес» — то, что оператор видит в «Параметрах»
-             * карточки. Он принимает только пару streetId/houseId из
-             * справочника ERP, поэтому сначала переводим заголовок дома
-             * техучёта в эту пару.
+             * Форма уже проверила адрес при выборе дома и передаёт результат
+             * (o.resolved) — записываем ровно то, что оператор увидел на экране.
+             * Если результата нет (сбой проверки), спрашиваем справочник здесь.
              *
-             * Дома в справочнике может не быть вовсе (техучёт шире). Это
-             * обычное дело, а не сбой: адрес уже лежит в описании заявки,
-             * и оператор его видит. Поэтому молча пропускаем, без
-             * предупреждений — они только зашумят результат.
-             *
-             * Параметр 152 «Координаты» есть только у заявки эксплуатации
-             * (182/183) — у обращения типа 28 его нет вовсе.
+             * Параметр 20 «Адрес» принимает только пару streetId/houseId, поэтому
+             * заголовок дома техучёта переводится в неё. Точного дома в справочнике
+             * может не быть (техучёт шире) — тогда записывается ближайший дом
+             * улицы и добавляется предупреждение, а настоящий адрес остаётся
+             * в описании заявки.
              */
-            const coords = o.coords;
-            if (o.addressTitle) {
-                const resolved = await this.resolveAddress(o.addressTitle);
-                if (resolved.ok) {
-                    // Адрес пишем в оба процесса: он нужен и поддержке,
-                    // и бригаде, а ERP его между процессами не копирует.
-                    const rootAddr = await this.setProcessAddress(requestId, resolved);
-                    if (!rootAddr.ok) {
-                        warnings.push(`адрес в обращении #${requestId} не записался: ${rootAddr.message || 'нет ответа'}`);
-                    }
-                    const childAddr = await this.setProcessAddress(childId, resolved);
-                    if (!childAddr.ok) {
-                        warnings.push(`адрес в заявке #${childId} не записался: ${childAddr.message || 'нет ответа'}`);
-                    }
-                }
-                // Не нашли в справочнике — адрес остаётся в описании, и всё
+            let resolved = o.resolved || null;
+            if (!resolved && o.addressTitle) {
+                resolved = await this.resolveAddress(o.addressTitle);
             }
-
-            if (coords && Number.isFinite(Number(coords.lat)) && Number.isFinite(Number(coords.lon))) {
-                const value = `${Number(coords.lat).toFixed(6)},${Number(coords.lon).toFixed(6)}`;
-                const childCoords = await this.setProcessParam(childId, PROCESS_PARAM_COORDS, [value]);
-                if (!childCoords.ok) {
-                    warnings.push(`координаты в заявке #${childId} не записались: ${childCoords.message || 'нет ответа'}`);
-                }
-                // Корень — по возможности: у типа 28 параметра нет, это норма
-                await this.setProcessParam(requestId, PROCESS_PARAM_COORDS, [value]);
-            }
-
-            /*
-             * Привязка дома (buildingSelect) — к корню: именно его карточку
-             * откроют из очереди. Работает только когда адрес в параметре 20
-             * уже записан, поэтому идёт последней и молча: сбой здесь ничего
-             * не ломает, координаты у оператора уже есть.
-             */
-            if (o.buildingId) {
-                await this.buildingSelect(requestId, o.buildingId).catch(() => null);
-            }
+            await this.applyProcessAddress(requestId, childId, {
+                resolved: resolved && resolved.ok ? resolved : null,
+                message: resolved && !resolved.ok ? (resolved.message || '') : '',
+                coords: o.coords,
+                building: o.buildingId ? { id: o.buildingId } : null,
+            }, warnings);
 
             /*
              * Файлы — в корневое обращение: ERP передаёт вложения связанному
@@ -2220,68 +2397,360 @@
         },
 
         /**
-         * Найти дом техучёта в справочнике ERP и вернуть streetId/houseId.
+         * Загрузка списка из справочника адресов с пагинацией.
          *
-         * Параметр 20 «Адрес» принимает только пару из СВОЕГО справочника:
-         * на запрос со свободным текстом ERP отвечает «Не удалось найти дом
-         * с таким номером». Поэтому имя дома из техучёта проходим по тому же
-         * справочнику: улица по названию и городу, дом по номеру.
-         *
-         * Возвращает {ok, streetId, houseId, street, house, message}.
-         * ok:false — дома в справочнике нет (обычное дело: техучёт шире).
+         * ERP отдаёт справочник страницами. С pageSize=300 дома обрезались:
+         * у улицы Южная в справочнике 363 дома, и существующий 195-й не
+         * попадал в выдачу — адрес считался ненайденным. recordCount в ответе
+         * говорит, сколько всего найдено, поэтому добираем страницы, пока не
+         * прочитаем всё (и не больше десяти — защита от зацикливания).
          */
-        async resolveAddress(title) {
+        async directoryList(method, params) {
+            const list = [];
+            const base = Object.assign({}, params, { method });
+            try {
+                for (let page = 1; page <= 10; page += 1) {
+                    const qs = new URLSearchParams(Object.assign({}, base, {
+                        'page.pageSize': '1000',
+                        'page.pageIndex': String(page),
+                    }));
+                    const text = await fetchText('/user/directory/address.do?' + qs.toString());
+                    const json = JSON.parse(text);
+                    const data = (json && json.data) || {};
+                    const rows = Array.isArray(data.list) ? data.list : [];
+                    rows.forEach((row) => list.push(row));
+                    const total = Number((data.page && data.page.recordCount) || NaN);
+                    if (!rows.length) break;
+                    if (!Number.isFinite(total) || list.length >= total) break;
+                }
+                return { ok: true, list, message: '' };
+            } catch (e) {
+                return { ok: false, list, message: e.message || String(e) };
+            }
+        },
+
+        /**
+         * Найти дом в справочнике ERP: точный, а если его нет — ближайший.
+         *
+         * Параметр 20 «Адрес» принимает только пару streetId/houseId из СВОЕГО
+         * справочника: на свободный текст ERP отвечает «Не удалось найти дом
+         * с таким номером». Поэтому адрес из техучёта или из договора проходим
+         * по справочнику:
+         *   1) улица по названию, город — по значимым словам (cityScore):
+         *      «Изобильное (п Знаменский)» и «тер. СНТ Изобильное (Знаменский)»
+         *      должны считаться одним городом;
+         *   2) дом — точное совпадение по нормализованному номеру (houseKey):
+         *      «15к.А» из договора = «15к.А» из справочника;
+         *   3) точного дома нет — ближайший по номеру дом этой улицы.
+         *
+         * Возвращает { ok, streetId, houseId, street, house, nearest,
+         * wantedHouse, pickedHouse, postIndex, message }. ok:false — записывать
+         * в параметр нечего (улицы нет в справочнике или дома нет вовсе).
+         */
+        async resolveAddressParts(parts) {
+            const p = parts || {};
+            const streetName = String(p.street || '').trim();
+            const houseName = String(p.house || '').trim();
+            const cityHint = String(p.city || '').trim();
+            const postIndex = String(p.postIndex || '').trim();
+
+            if (!streetName || !houseName) {
+                return { ok: false, message: 'не разобрать адрес: ' + (streetName || '') };
+            }
+
+            // Форма проверяет адрес при открытии, отправка — ещё раз: без кэша
+            // это два одинаковых похода в справочник на каждую заявку.
+            const cacheKey = [cityHint, streetName, houseName, postIndex].join('|');
+            const cached = ADDR_RESOLVE_CACHE.get(cacheKey);
+            if (cached && cached.until > Date.now()) return cached.value;
+            const remember = (value) => {
+                ADDR_RESOLVE_CACHE.set(cacheKey, { until: Date.now() + ADDR_RESOLVE_TTL_MS, value });
+                while (ADDR_RESOLVE_CACHE.size > 100) {
+                    ADDR_RESOLVE_CACHE.delete(ADDR_RESOLVE_CACHE.keys().next().value);
+                }
+                return value;
+            };
+
+            const norm = (s) => String(s == null ? '' : s)
+                .replace(/\s+/g, ' ').trim().toLowerCase().replace(/ё/g, 'е');
+            const streetKey = norm(streetName);
+
+            try {
+                const streetsRes = await this.directoryList('streetSearch', { title: streetName });
+                if (!streetsRes.ok) return { ok: false, message: streetsRes.message };
+
+                // Название улицы: сначала точное совпадение. Если его нет —
+                // вхождение (в договоре бывает «ул. Ленина», в справочнике «Ленина»).
+                const titled = streetsRes.list.filter((s) => norm(s.title) === streetKey);
+                const loose = titled.length ? [] : streetsRes.list.filter((s) => {
+                    const t = norm(s.title);
+                    return t && (t.indexOf(streetKey) >= 0 || streetKey.indexOf(t) >= 0);
+                });
+                const byName = titled.length ? titled : loose;
+
+                const candidates = byName
+                    .map((street) => ({
+                        street,
+                        score: cityScore((street.addressCity && street.addressCity.title) || '', cityHint),
+                    }))
+                    .filter((c) => c.score > 0)
+                    .sort((a, b) => (b.score - a.score) || (Number(a.street.id) - Number(b.street.id)));
+
+                if (!candidates.length) {
+                    // Улица в справочнике есть, но не в том городе — это не
+                    // «улицы нет», а другой населённый пункт. Сообщение важно:
+                    // по нему оператор поймёт, что адрес перепутан.
+                    if (byName.length) {
+                        return {
+                            ok: false,
+                            message: 'улицы «' + streetName + '» нет в справочнике'
+                                + (cityHint ? ' города «' + cityHint + '»' : ''),
+                        };
+                    }
+                    return { ok: false, message: 'улицы «' + streetName + '» нет в справочнике ERP' };
+                }
+
+                // Дом: точное совпадение. Улиц с одинаковым названием и городом
+                // бывает несколько («Полевой» в Краснодаре — две), поэтому
+                // перебираем кандидатов, пока дом не найдётся.
+                const wantHouseKey = houseKey(houseName);
+                const fetched = [];
+                let exactFallback = null;
+
+                for (const cand of candidates.slice(0, 5)) {
+                    const housesRes = await this.directoryList('houseSearch', {
+                        streetId: String(cand.street.id),
+                    });
+                    if (!housesRes.ok) continue;
+                    fetched.push({ cand, houses: housesRes.list });
+
+                    const house = housesRes.list.find((h) => houseKey(h.houseAndFrac) === wantHouseKey);
+                    if (!house) continue;
+                    const housePost = String(house.postIndex || '');
+                    const variant = {
+                        ok: true,
+                        streetId: String(cand.street.id),
+                        houseId: String(house.id),
+                        street: streetName,
+                        house: String(house.houseAndFrac || houseName),
+                        nearest: false,
+                        wantedHouse: houseName,
+                        pickedHouse: String(house.houseAndFrac || ''),
+                        postIndex: housePost,
+                        message: '',
+                    };
+                    // Индекс из договора — сильный признак нужного города:
+                    // при совпадении сразу возвращаем, иначе запоминаем запасной.
+                    if (!postIndex || !housePost || housePost === postIndex) return remember(variant);
+                    if (!exactFallback) exactFallback = variant;
+                }
+                if (exactFallback) return remember(exactFallback);
+
+                // Точного дома нет — ближайший по номеру среди прочитанных улиц.
+                let best = null;
+                fetched.forEach((row) => {
+                    const near = nearestHouse(row.houses, houseName);
+                    if (!near) return;
+                    if (!best
+                        || near.distance < best.near.distance
+                        || (near.distance === best.near.distance && row.cand.score > best.cand.score)) {
+                        best = { cand: row.cand, near };
+                    }
+                });
+                if (!best) {
+                    return { ok: false, message: 'дома «' + houseName + '» нет в справочнике ERP' };
+                }
+
+                const nearHouse = best.near.item;
+                return remember({
+                    ok: true,
+                    streetId: String(best.cand.street.id),
+                    houseId: String(nearHouse.id),
+                    street: streetName,
+                    house: String(nearHouse.houseAndFrac || ''),
+                    nearest: true,
+                    wantedHouse: houseName,
+                    pickedHouse: String(nearHouse.houseAndFrac || ''),
+                    postIndex: String(nearHouse.postIndex || ''),
+                    distance: best.near.distance,
+                    message: '',
+                });
+            } catch (e) {
+                return { ok: false, message: e.message || String(e) };
+            }
+        },
+
+        /**
+         * Найти дом техучёта в справочнике ERP (обёртка над resolveAddressParts).
+         * Вызывается с заголовком техучёта «, , Город, , Улица, Дом».
+         */
+        async resolveAddress(title, opts) {
             const p = this.parseBuildingTitle(title);
             if (!p.street || !p.house) {
                 return { ok: false, message: 'не разобрать адрес: ' + (title || '') };
             }
+            return this.resolveAddressParts({
+                city: p.city,
+                street: p.street,
+                house: p.house,
+                postIndex: (opts && opts.postIndex) || '',
+            });
+        },
 
-            const post = (body) => fetch('/user/directory/address.do', {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body,
-            }).then((r) => r.json());
-
+        /**
+         * Адрес подключения из договора — параметр 41 «Адрес подключения».
+         *
+         * Возвращает { ok, text, parts, message }: text — как в карточке
+         * («350055, тер. СНТ Изобильное (Знаменский), Земляничная, д. 63, 1 эт.»),
+         * parts — результат parseBillingAddress.
+         */
+        async contractAddress(cid) {
+            const id = cid || this.contractId();
+            if (!id) return { ok: false, text: '', parts: null, message: 'Нет ID договора' };
             try {
-                // 1) Улица: имя может повторяться в десятках населённых пунктов,
-                // поэтому сравниваем ещё и город.
-                const st = await post('method=streetSearch&page.pageSize=300&title='
-                    + encodeURIComponent(p.street));
-                const streets = (st && st.data && st.data.list) || [];
-                const cityNorm = p.city.toLowerCase();
-                const matches = streets.filter((s) => {
-                    if (s.title.toLowerCase() !== p.street.toLowerCase()) return false;
-                    if (!cityNorm) return true;
-                    return String((s.addressCity && s.addressCity.title) || '')
-                        .toLowerCase().indexOf(cityNorm) >= 0;
-                });
-                if (!matches.length) {
-                    return { ok: false, message: 'улицы нет в справочнике ERP' };
+                const fields = await this.paramsRemote(id);
+                const text = String((fields && fields['Адрес подключения']) || '')
+                    .replace(/\s+/g, ' ').trim();
+                if (!text) {
+                    return {
+                        ok: false, text: '', parts: null,
+                        message: 'в договоре не заполнен параметр «Адрес подключения»',
+                    };
                 }
+                const parts = parseBillingAddress(text);
+                return { ok: parts.ok, text, parts, message: parts.message || '' };
+            } catch (e) {
+                return { ok: false, text: '', parts: null, message: e.message || String(e) };
+            }
+        },
 
-                // 2) Дом в найденной улице. Перебираем улицы, пока дом не найдётся.
-                for (const street of matches) {
-                    const hs = await post('method=houseSearch&page.pageSize=300&streetId='
-                        + encodeURIComponent(street.id));
-                    const houses = (hs && hs.data && hs.data.list) || [];
-                    const house = houses.find((h) => String(h.houseAndFrac || '').toLowerCase()
-                        === p.house.toLowerCase());
-                    if (house) {
-                        return {
-                            ok: true,
-                            streetId: String(street.id),
-                            houseId: String(house.id),
-                            street: p.street,
-                            house: p.house,
-                            message: '',
-                        };
+        /**
+         * Дом техучёта для адреса договора: координаты и привязка к карте.
+         *
+         * Нужен только как дополнение: параметр 20 пишется по справочнику ERP,
+         * а координаты берутся из техучёта. Запрос строим с населённым пунктом:
+         * без него «Степная 1/1» находит дома в десятке сёл, и нужный теряется.
+         */
+        async findTechBuilding(parts) {
+            const p = parts || {};
+            if (!p.street || !p.house) return null;
+            const city = cityTokens(String(p.settlement || '')).join(' ');
+            const queries = [
+                [city, p.street, p.house].filter(Boolean).join(' '),
+                [p.street, p.house].filter(Boolean).join(' '),
+            ];
+            const wantHouseKey = houseKey(p.house);
+            const hasCoords = (b) => Number.isFinite(b.lat) && Number.isFinite(b.lon)
+                && !(Number(b.lat) === 0 && Number(b.lon) === 0);
+
+            for (let i = 0; i < queries.length; i += 1) {
+                const res = await this.buildingSearch(queries[i]);
+                if (!res.ok || !res.buildings.length) continue;
+                const matched = res.buildings.filter((b) => {
+                    const t = this.parseBuildingTitle(b.title);
+                    return houseKey(t.house) === wantHouseKey;
+                });
+                if (!matched.length) continue;
+                const best = matched
+                    .map((b) => ({
+                        b,
+                        score: cityScore(this.parseBuildingTitle(b.title).city, p.settlement || ''),
+                        coords: hasCoords(b) ? 1 : 0,
+                    }))
+                    .sort((a, b) => (b.score - a.score) || (b.coords - a.coords)
+                        || String(a.b.id).localeCompare(String(b.b.id)))
+                    .find((row) => row.coords);
+                if (best) return best.b;
+            }
+            return null;
+        },
+
+        /**
+         * Готовый адрес для обращения по договору: разбор, справочник ERP,
+         * дом техучёта. Возвращает всё, что нужно applyProcessAddress.
+         */
+        async resolveContractAddress(cid) {
+            const addr = await this.contractAddress(cid);
+            if (!addr.ok) {
+                return {
+                    ok: false, text: addr.text || '', parts: addr.parts || null,
+                    resolved: null, building: null, coords: null, message: addr.message || '',
+                };
+            }
+            const resolved = await this.resolveAddressParts({
+                city: addr.parts.settlement,
+                street: addr.parts.street,
+                house: addr.parts.house,
+                postIndex: addr.parts.postIndex,
+            });
+            const tech = await this.findTechBuilding(addr.parts).catch(() => null);
+            return {
+                ok: resolved.ok,
+                text: addr.text,
+                parts: addr.parts,
+                resolved: resolved.ok ? resolved : null,
+                building: tech
+                    ? { id: String(tech.id), title: tech.title || '', label: buildingLabel(tech.title) }
+                    : null,
+                coords: tech ? { lat: tech.lat, lon: tech.lon } : null,
+                message: resolved.ok ? '' : (resolved.message || ''),
+            };
+        },
+
+        /**
+         * Записать адрес в процессы: параметр 20 — в обращение и дочернюю,
+         * координаты 152 — в дочернюю (у типа 28 параметра нет), дом техучёта —
+         * привязать к обращению.
+         *
+         * Сбои не бросают исключение, а копятся в warnings: заявка уже создана,
+         * и оператор должен видеть, что именно не записалось.
+         */
+        async applyProcessAddress(rootId, childId, data, warnings) {
+            const w = warnings || [];
+            const d = data || {};
+            const resolved = d.resolved || null;
+            let ok = false;
+
+            if (resolved) {
+                if (resolved.nearest) {
+                    w.push(`в адреске нет дома ${resolved.wantedHouse} на улице ${resolved.street}`
+                        + ` — записан ближайший ${resolved.pickedHouse}`);
+                }
+                const root = await this.setProcessAddress(rootId, resolved);
+                if (!root.ok) {
+                    w.push(`адрес в обращении #${rootId} не записался: ${root.message || 'нет ответа'}`);
+                }
+                ok = root.ok;
+                if (childId) {
+                    const child = await this.setProcessAddress(childId, resolved);
+                    if (!child.ok) {
+                        w.push(`адрес в заявке #${childId} не записался: ${child.message || 'нет ответа'}`);
                     }
                 }
-                return { ok: false, message: 'дома нет в справочнике ERP' };
-            } catch (e) {
-                return { ok: false, message: e.message || String(e) };
+            } else if (d.message) {
+                w.push(d.message);
             }
+
+            /*
+             * Координаты и дом — независимо от параметра 20.
+             *
+             * Точка из техучёта нужна и тогда, когда дома в справочнике нет:
+             * по ней открывается «Карта линий», и она точнее любого адреса.
+             * Привязка дома (buildingSelect) работает только после записи
+             * параметра 20, поэтому при неудаче просто молчит.
+             */
+            if (childId && d.coords
+                && Number.isFinite(Number(d.coords.lat)) && Number.isFinite(Number(d.coords.lon))) {
+                const value = `${Number(d.coords.lat).toFixed(6)},${Number(d.coords.lon).toFixed(6)}`;
+                const coords = await this.setProcessParam(childId, PROCESS_PARAM_COORDS, [value]);
+                if (!coords.ok) {
+                    w.push(`координаты в заявке #${childId} не записались: ${coords.message || 'нет ответа'}`);
+                }
+            }
+            if (d.building && d.building.id) {
+                await this.buildingSelect(rootId, d.building.id).catch(() => null);
+            }
+            return { ok, warnings: w };
         },
 
         /**
@@ -2299,7 +2768,7 @@
             const body = [
                 'method=parameterUpdate',
                 'id=' + encodeURIComponent(pid),
-                'paramId=20',
+                'paramId=' + PROCESS_PARAM_ADDRESS,
                 'streetId=' + encodeURIComponent(resolved.streetId),
                 'houseId=' + encodeURIComponent(resolved.houseId),
                 'street=' + encodeURIComponent(resolved.street || ''),
@@ -5212,6 +5681,20 @@
         .tp-proc-form-head {
             font-size: 12px; font-weight: 600; color: var(--tp-fg);
         }
+        /* Адрес из договора: что уйдёт в параметры и что сделает справочник.
+           Строка появляется, когда адрес удалось прочитать; проверка адрески
+           догружается следом и заменяет «проверяю…» на результат. */
+        .tp-proc-addr {
+            font-size: 12px; line-height: 1.5; color: var(--tp-fg2);
+            background: rgba(127,127,127,.09); border-radius: 8px; padding: 8px 10px;
+        }
+        .tp-proc-addr[hidden] { display: none; }
+        .tp-proc-addr b { font-weight: 600; color: var(--tp-fg); }
+        .tp-proc-addr .tp-proc-addr-note { color: var(--tp-fg3); }
+        .tp-proc-addr .tp-proc-addr-state { display: block; margin-top: 3px; }
+        .tp-proc-addr .tp-proc-addr-state.is-ok { color: var(--tp-ok); }
+        .tp-proc-addr .tp-proc-addr-state.is-warn { color: var(--tp-warn); }
+        .tp-proc-addr .tp-proc-addr-state.is-bad { color: var(--tp-bad); }
         .tp-proc-form textarea {
             font: inherit; color: var(--tp-fg); resize: vertical; min-height: 76px;
             background: rgba(127,127,127,.10);
@@ -7156,6 +7639,7 @@
             <div class="tp-lazy-body">${skeleton(2)}</div>
             <div class="tp-proc-form" hidden>
                 <div class="tp-proc-form-head"></div>
+                <div class="tp-proc-addr" hidden></div>
                 <label class="tp-field">
                     <span>Описание</span>
                     <textarea rows="4" placeholder="Что случилось, адрес, детали для монтажника"></textarea>
@@ -8918,6 +9402,98 @@
      * Всю работу с ERP делает ERP.createLineRequest, здесь только форма,
      * накопитель файлов и текст результата.
      */
+    /**
+     * Строка «Адрес из договора» в форме заявки.
+     *
+     * Показывает, что уйдёт в параметр 20 и что с адресом сделает справочник
+     * ERP: точный дом / ближайший дом / адрес не найден. Результат проверки
+     * кэшируется на панели и уходит в createLineRequest — оператор увидит
+     * в результате ровно то, что было на экране.
+     *
+     * Резолв асинхронный: сначала показываем сам адрес из договора (он уже
+     * прочитан при отрисовке панели), затем подменяем «проверяю…» на итог.
+     */
+    function renderProcAddress(panel, card) {
+        const form = card.querySelector('.tp-proc-form');
+        if (!form) return;
+        const box = form.querySelector('.tp-proc-addr');
+        if (!box) return;
+
+        const cid = panel.dataset.contractId || card.dataset.contract || '';
+        if (!cid) { box.hidden = true; return; }
+
+        const raw = String((panel._tpParams && panel._tpParams.fields
+            && panel._tpParams.fields['Адрес подключения']) || '')
+            .replace(/\s+/g, ' ').trim();
+
+        const paint = (data) => {
+            if (panel.dataset.contractId && panel.dataset.contractId !== cid) return;
+            const text = String((data && data.text) || raw || '').trim();
+            if (!text) {
+                box.innerHTML = '<b>Адрес из договора:</b> в договоре не заполнен «Адрес подключения»'
+                    + '<span class="tp-proc-addr-state is-warn">'
+                    + 'адрес в параметры не попадёт — укажите его в описании</span>';
+                box.hidden = false;
+                return;
+            }
+            const hint = '<span class="tp-proc-addr-note"> Если абонент называет другой адрес'
+                + ' — укажите его в описании.</span>';
+            if (data && data.resolved) {
+                const r = data.resolved;
+                if (r.nearest) {
+                    box.innerHTML = '<b>Адрес из договора:</b> ' + esc(text) + hint
+                        + '<span class="tp-proc-addr-state is-warn">дома ' + esc(r.wantedHouse)
+                        + ' нет в адреске — запишется ближайший ' + esc(r.pickedHouse)
+                        + '; он уйдёт в параметры обращения и заявки.</span>';
+                } else {
+                    box.innerHTML = '<b>Адрес из договора:</b> ' + esc(text) + hint
+                        + '<span class="tp-proc-addr-state is-ok">в адреске: ' + esc(r.street)
+                        + ', д. ' + esc(r.house) + ' — уйдёт в параметры обращения и заявки.</span>';
+                }
+            } else {
+                const why = (data && data.message) || 'не удалось проверить адрес в адреске';
+                box.innerHTML = '<b>Адрес из договора:</b> ' + esc(text) + hint
+                    + '<span class="tp-proc-addr-state is-bad">'
+                    + esc(why) + ' — адрес в параметры не попадёт.</span>';
+            }
+            box.hidden = false;
+        };
+
+        if (panel._tpAddrCid === cid && panel._tpAddr) {
+            paint(panel._tpAddr);
+            return;
+        }
+
+        // Первый показ формы по этому договору — запускаем проверку один раз.
+        if (panel._tpAddrCid !== cid) {
+            panel._tpAddrCid = cid;
+            panel._tpAddr = null;
+            panel._tpAddrPromise = ERP.resolveContractAddress(cid).catch((e) => ({
+                ok: false, text: raw, parts: null, resolved: null,
+                message: (e && e.message) || String(e),
+            }));
+        }
+
+        if (raw) {
+            box.innerHTML = '<b>Адрес из договора:</b> ' + esc(raw)
+                + '<span class="tp-proc-addr-note"> Если абонент называет другой адрес'
+                + ' — укажите его в описании.</span>'
+                + '<span class="tp-proc-addr-state">проверяю адреску…</span>';
+            box.hidden = false;
+        } else {
+            box.hidden = true;
+        }
+
+        const promise = panel._tpAddrPromise;
+        if (promise) {
+            promise.then((data) => {
+                if (panel._tpAddrCid !== cid) return;
+                panel._tpAddr = data;
+                paint(data);
+            });
+        }
+    }
+
     function createLineRequest(panel, card, btn) {
         const form = card.querySelector('.tp-proc-form');
         if (!form) return;
@@ -8937,6 +9513,10 @@
         form.hidden = false;
         const head = form.querySelector('.tp-proc-form-head');
         if (head) head.textContent = 'Заявка: ' + label;
+
+        // Адрес показываем сразу: оператор должен видеть, куда уйдёт заявка,
+        // ещё до того, как начнёт писать описание.
+        try { renderProcAddress(panel, card); } catch (e) { /* строка адреса не критична */ }
 
         const ta = form.querySelector('textarea');
         if (ta) ta.focus();
@@ -9119,7 +9699,16 @@
                 say('', '');
 
                 try {
-                    const res = await ERP.createLineRequest(cid, kind, { description, files });
+                    // Адрес уже проверен при открытии формы. Если проверка
+                    // не успела (оператор кликнул сразу) — дочитываем здесь,
+                    // иначе параметр 20 остался бы пустым.
+                    const address = (panel._tpAddrCid === cid && panel._tpAddr)
+                        ? panel._tpAddr
+                        : await (panel._tpAddrCid === cid && panel._tpAddrPromise
+                            ? panel._tpAddrPromise
+                            : ERP.resolveContractAddress(cid)
+                        ).catch(() => null);
+                    const res = await ERP.createLineRequest(cid, kind, { description, files, address });
                     if (res.ok) {
                         const warn = (res.warnings || []).length
                             ? `<div class="tp-proc-msg is-warn">${res.warnings.map((w) => esc(w)).join('<br>')}</div>`
@@ -12552,6 +13141,11 @@
         // Раскрытие истории сервисов — тоже: у нового договора свой список,
         // и открывать его за оператора незачем.
         panel._tpSvcMoreOpen = false;
+        // Проверка адреса договора: у нового договора свой адрес и свой
+        // результат справочника, старый приклеился бы к чужой карточке.
+        panel._tpAddr = null;
+        panel._tpAddrCid = '';
+        panel._tpAddrPromise = null;
 
         panel.innerHTML = '<div class="tp-loading">Загрузка данных договора…</div>'
             + '<div class="tp-body"></div>';
@@ -14056,6 +14650,10 @@
         .tp-ls-verdict.is-ok { color: var(--ok-color, #1f8f42); }
         .tp-ls-verdict.is-bad { color: var(--tp-pp-warn, #b25000); }
         .tp-ls-map-note { color: var(--hint-color, rgba(29,29,31,.5)); }
+        /* Статус адреса в адресном справочнике ERP: обычный — найден точно,
+           предупреждающий — записывается ближайший дом или адреса нет вовсе. */
+        .tp-ls-addr-note { color: var(--hint-color, rgba(29,29,31,.5)); }
+        .tp-ls-addr-note.is-warn { color: var(--tp-pp-warn, #b25000); }
 
         /* Кнопка отправки заблокирована — говорим почему, а не молчим */
         .tp-ls-btns button[disabled] { opacity: .55; cursor: default; }
@@ -15703,8 +16301,19 @@
         const loadLines = async (building) => {
             picked = building;
             lines = null;
+            building._tpResolved = null;
             refreshSubmitState();
-            setVerdict('', 'Проверяю линии…');
+            setVerdict('', 'Проверяю линии и адрес в адреске…');
+
+            /*
+             * Адрес проверяем параллельно с линиями: это разные ручки, и
+             * оператору незачем ждать дважды. Результат сохраняем на выбранном
+             * доме и передаём при отправке — в параметр 20 уйдёт ровно то,
+             * что написано в вердикте, без второго похода в справочник.
+             */
+            const addrPromise = ERP.resolveAddress(building.title).catch((e) => ({
+                ok: false, message: (e && e.message) || String(e),
+            }));
 
             const res = await ERP.linesAt(building.lat, building.lon);
             if (!res.ok) {
@@ -15718,13 +16327,32 @@
             const cables = (res.cables || []).length;
             const nodes = (res.nodes || []).length;
 
-            if (cables > 0) {
-                setVerdict('is-ok', `Наши линии есть: ${cables} `
-                    + `${cables === 1 ? 'кабель' : 'кабелей'}, ${nodes} узлов. `
-                    + 'Заявку создать можно.');
+            const addr = await addrPromise;
+            if (picked !== building) return;
+            building._tpResolved = addr && addr.ok ? addr : null;
+
+            let note = '';
+            let noteCls = 'tp-ls-addr-note';
+            if (addr && addr.ok) {
+                if (addr.nearest) {
+                    noteCls += ' is-warn';
+                    note = `в адреске нет дома ${addr.wantedHouse} — запишется ближайший `
+                        + `${addr.pickedHouse}; так и будет в параметре «Адрес»`;
+                } else {
+                    note = `адрес в адреске: ${addr.street}, д. ${addr.house}`;
+                }
             } else {
-                setVerdict('is-bad', 'Наших линий в этой точке нет. Заявку создать нельзя.');
+                noteCls += ' is-warn';
+                note = 'адрес не найден в адреске — параметр «Адрес» не заполнится'
+                    + (addr && addr.message ? ': ' + addr.message : '');
             }
+
+            const head = cables > 0
+                ? `Наши линии есть: ${cables} ${cables === 1 ? 'кабель' : 'кабелей'}, `
+                    + `${nodes} узлов. Заявку создать можно.`
+                : 'Наших линий в этой точке нет. Заявку создать нельзя.';
+            setVerdict(cables > 0 ? 'is-ok' : 'is-bad',
+                esc(head) + '<br><span class="' + noteCls + '">' + esc(note) + '</span>');
 
             drawMap({ lat: building.lat, lon: building.lon, title: building.label || building.title }, res);
             refreshSubmitState();
@@ -16023,6 +16651,9 @@
                         // очищенной строке позиции съезжают — улица попадёт
                         // в город, и дом не найдётся.
                         addressTitle: picked ? picked.title : '',
+                        // Результат проверки адрески, показанный в вердикте:
+                        // в параметр 20 уйдёт ровно он (точный или ближайший дом).
+                        resolved: picked && picked._tpResolved ? picked._tpResolved : null,
                     });
 
                     if (res.ok) {
