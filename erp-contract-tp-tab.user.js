@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.91
+// @version      0.72.92
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.91';
+    const SELF_VERSION = '0.72.92';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -866,6 +866,73 @@
             return { ok: false, message: 'не удалось разобрать адрес: ' + src };
         }
         return { ok: true, postIndex, settlement, street, house, message: '' };
+    };
+
+    /**
+     * Разбор строки из поля адреса в заявке без абонента.
+     *
+     * Оператор вводит «Перспективная 315» или «315 Перспективная», иногда
+     * с городом и запятой. Возвращает { street, house, city } или null,
+     * если номера дома в строке нет: без дома искать в справочнике нечего.
+     *
+     * Это НЕ разбор адреса договора: здесь город не выделяется жёстко,
+     * а приходит подсказкой, которую поиск улиц проверяет сам.
+     */
+    const parseAddressQuery = (text) => {
+        const src = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+        if (!src) return null;
+        const houseRe = /^(?:д\.?\s*)?(\d[\wа-яА-ЯёЁ./-]*)$/i;
+        const streetOf = (s) => String(s || '')
+            .replace(/^(ул\.?|улица)\s*/i, '')
+            .replace(/\s*-\s*$/, '')
+            .trim();
+
+        // С запятыми — как в карточке ERP: «Город - Улица, 315» или
+        // «тер. X, Улица, д. 315». Справочник показывает улицу как
+        // «Населённый пункт - Улица», поэтому « - » тоже разбираем.
+        if (src.indexOf(',') >= 0) {
+            const p = parseBillingAddress(src);
+            if (p.ok) return { street: p.street, house: p.house, city: p.settlement || '' };
+
+            const parts = src.split(',').map((s) => s.trim()).filter(Boolean);
+            const last = parts[parts.length - 1] || '';
+            const m = last.match(houseRe);
+            if (m && parts.length >= 2) {
+                let street = parts[parts.length - 2];
+                let city = parts.slice(0, -2).join(', ');
+                const dash = street.lastIndexOf(' - ');
+                if (dash >= 0) {
+                    city = [city, street.slice(0, dash)].filter(Boolean).join(', ');
+                    street = street.slice(dash + 3);
+                }
+                street = streetOf(street);
+                if (street) return { street, house: m[1], city };
+            }
+        }
+
+        const words = src.split(' ');
+        const isHouse = (w) => /^\d/.test(w || '');
+        let house = '';
+        let rest = [];
+        if (words.length >= 2 && isHouse(words[words.length - 1])) {
+            house = words[words.length - 1];
+            rest = words.slice(0, -1);
+        } else if (words.length >= 2 && isHouse(words[0])) {
+            house = words[0];
+            rest = words.slice(1);
+        }
+        if (!house || !rest.length) return null;
+
+        let street = rest.join(' ');
+        let city = '';
+        const dash = street.lastIndexOf(' - ');
+        if (dash >= 0) {
+            city = street.slice(0, dash);
+            street = street.slice(dash + 3);
+        }
+        street = streetOf(street);
+        if (!street) return null;
+        return { street, house, city };
     };
 
     /**
@@ -2595,6 +2662,162 @@
                 house: p.house,
                 postIndex: (opts && opts.postIndex) || '',
             });
+        },
+
+        /**
+         * Кандидаты из адресного справочника ERP по свободному тексту.
+         *
+         * Нужен, когда техучёт дома не знает: адрес может быть заведён только
+         * в справочнике ERP (именно его показывает параметр 20), но дома в
+         * техучёте нет вовсе. Раньше такая заявка не создавалась: форма
+         * требовала дом с координатами, чтобы проверить линии. Теперь адрес
+         * можно взять из справочника — без проверки линий, но с настоящим
+         * адресом в параметрах.
+         *
+         * Возвращает { ok, list, exact, message }, где каждый элемент list —
+         * { streetId, houseId, street, house, cityTitle, postIndex, nearest,
+         * wantedHouse, pickedHouse }. Если точного дома нет, по требованию
+         * показываем ближайший дом улицы (nearest: true).
+         */
+        async lookupDirectoryCandidates(query, opts) {
+            const limit = Math.max(1, Math.min(10, Number((opts && opts.limit) || 6)));
+            const parsed = parseAddressQuery(query);
+            if (!parsed || !parsed.street || !parsed.house) {
+                return { ok: false, list: [], exact: false, message: 'нужна улица и номер дома' };
+            }
+
+            const norm = (s) => String(s == null ? '' : s)
+                .replace(/\s+/g, ' ').trim().toLowerCase().replace(/ё/g, 'е');
+            const wantHouse = houseKey(parsed.house);
+
+            /*
+             * Улицу ищем по всему, что стоит до номера дома. Если оператор
+             * начал с города («Краснодар Южная 195»), полное название улицы
+             * совпадений не даст — пробуем укороченные варианты, а отрезанное
+             * уходит подсказкой города.
+             */
+            const words = parsed.street.split(' ');
+            const attempts = [];
+            for (let cut = 0; cut <= Math.min(2, words.length - 1); cut += 1) {
+                attempts.push({
+                    street: words.slice(cut).join(' '),
+                    city: cut ? words.slice(0, cut).join(' ') : (parsed.city || ''),
+                });
+            }
+
+            let streets = [];
+            for (const attempt of attempts) {
+                const res = await this.directoryList('streetSearch', { title: attempt.street });
+                if (!res.ok) continue;
+                const key = norm(attempt.street);
+                const exact = res.list.filter((s) => norm(s.title) === key);
+                /*
+                 * Сначала только точное название улицы. «Содержит» здесь опасно:
+                 * на «Краснодар Южная» подстрока «Южная» совпала бы со всеми
+                 * Южными области, и подсказка города утонула бы в них.
+                 * Нестрогий поиск — отдельная попытка ниже, когда точного нет.
+                 */
+                const variants = exact;
+                if (!variants.length) continue;
+                const matched = variants
+                    .map((s) => ({
+                        s,
+                        score: cityScore((s.addressCity && s.addressCity.title) || '', attempt.city),
+                    }))
+                    .filter((x) => x.score > 0)
+                    .sort((a, b) => (b.score - a.score) || (Number(a.s.id) - Number(b.s.id)));
+                if (!matched.length) continue;
+                // Если город совпал точно, а не «содержит» его название,
+                // оставляем только такие улицы: иначе в списке ближайших
+                // домов окажутся сёла с тем же названием улицы.
+                const exactCity = matched.filter((x) => x.score >= 100);
+                streets = (exactCity.length ? exactCity : matched).map((x) => x.s);
+                break;
+            }
+
+            // Точного названия улицы нет — последняя попытка нестрогим поиском
+            // («Ленина» → «ул. Ленина»). Только в направлении «название улицы
+            // содержит введённое»: обратное давало бы мусор из подстрок.
+            if (!streets.length) {
+                for (const attempt of attempts) {
+                    const res = await this.directoryList('streetSearch', { title: attempt.street });
+                    if (!res.ok) continue;
+                    const key = norm(attempt.street);
+                    const loose = res.list.filter((s) => norm(s.title).indexOf(key) >= 0);
+                    if (!loose.length) continue;
+                    const matched = loose
+                        .map((s) => ({
+                            s,
+                            score: cityScore((s.addressCity && s.addressCity.title) || '', attempt.city),
+                        }))
+                        .filter((x) => x.score > 0)
+                        .sort((a, b) => (b.score - a.score) || (Number(a.s.id) - Number(b.s.id)));
+                    if (!matched.length) continue;
+                    const exactCity = matched.filter((x) => x.score >= 100);
+                    streets = (exactCity.length ? exactCity : matched).map((x) => x.s);
+                    break;
+                }
+            }
+            if (!streets.length) {
+                return { ok: false, list: [], exact: false, message: 'улицы нет в адресном справочнике ERP' };
+            }
+
+            const exactRows = [];
+            const nearRows = [];
+            for (const street of streets.slice(0, 15)) {
+                const housesRes = await this.directoryList('houseSearch', {
+                    streetId: String(street.id),
+                });
+                if (!housesRes.ok) continue;
+                const cityTitle = String((street.addressCity && street.addressCity.title) || '');
+                const house = housesRes.list.find((h) => houseKey(h.houseAndFrac) === wantHouse);
+                if (house) {
+                    exactRows.push({
+                        // ok: true — строка сразу годится как resolved для
+                        // записи в параметр 20 (applyProcessAddress проверяет ok).
+                        ok: true,
+                        streetId: String(street.id),
+                        houseId: String(house.id),
+                        street: String(street.title || ''),
+                        house: String(house.houseAndFrac || ''),
+                        cityTitle,
+                        postIndex: String(house.postIndex || ''),
+                        nearest: false,
+                        wantedHouse: parsed.house,
+                        pickedHouse: String(house.houseAndFrac || ''),
+                    });
+                } else {
+                    const near = nearestHouse(housesRes.list, parsed.house);
+                    if (near) {
+                        nearRows.push({
+                            ok: true,
+                            streetId: String(street.id),
+                            houseId: String(near.item.id),
+                            street: String(street.title || ''),
+                            house: String(near.item.houseAndFrac || ''),
+                            cityTitle,
+                            postIndex: String(near.item.postIndex || ''),
+                            nearest: true,
+                            wantedHouse: parsed.house,
+                            pickedHouse: String(near.item.houseAndFrac || ''),
+                        });
+                    }
+                }
+                if (exactRows.length >= limit) break;
+            }
+
+            // Точные совпадения важнее ближайших: если дом есть хотя бы в одном
+            // городе, ближайшие дома других городов оператору не показываем.
+            const list = (exactRows.length ? exactRows : nearRows)
+                .slice(0, limit)
+                .sort((a, b) => String(a.cityTitle).localeCompare(String(b.cityTitle))
+                    || String(a.house).localeCompare(String(b.house)));
+            return {
+                ok: list.length > 0,
+                list,
+                exact: exactRows.length > 0,
+                message: list.length ? '' : 'дома нет в адресном справочнике ERP',
+            };
         },
 
         /**
@@ -14619,6 +14842,15 @@
             color: var(--hint-color, rgba(29,29,31,.5));
             border-top: 1px solid var(--input-border-color, rgba(0,0,0,.07));
         }
+        /* Адрес из адресного справочника ERP: техучёт дома не знает, но адрес
+           настоящий — он и пойдёт в параметр 20. Источник подписываем, чтобы
+           оператор понимал, почему нет координат и карты. */
+        .tp-ls-dir-head {
+            padding: 6px 8px 4px; font-size: 10.5px; font-weight: 600;
+            color: var(--hint-color, rgba(29,29,31,.55));
+        }
+        .tp-ls-pick-row.is-dir { border-left: 3px solid rgba(255,149,0,.6); }
+        .tp-ls-pick-row.is-dir .tp-ls-pick-coord { color: var(--tp-pp-warn, #b25000); }
 
         /* Карта. z-index: 0 обязателен: Leaflet создаёт свой stacking context,
            и без него его панели (зум, атрибуция) лезут поверх шапки ERP. */
@@ -14649,6 +14881,8 @@
         .tp-ls-verdict:empty { display: none; }
         .tp-ls-verdict.is-ok { color: var(--ok-color, #1f8f42); }
         .tp-ls-verdict.is-bad { color: var(--tp-pp-warn, #b25000); }
+        /* Предупреждение, а не отказ: заявку создать можно, но линии не проверены. */
+        .tp-ls-verdict.is-warn { color: var(--tp-pp-warn, #b25000); }
         .tp-ls-map-note { color: var(--hint-color, rgba(29,29,31,.5)); }
         /* Статус адреса в адресном справочнике ERP: обычный — найден точно,
            предупреждающий — записывается ближайший дом или адреса нет вовсе. */
@@ -16009,8 +16243,9 @@
                 <div class="tp-ls-msg"></div>
                 <div class="tp-ls-note">
                     Обращение создаётся без договора, заявитель — «Не абонент».
-                    Адрес ищется по нашему техучёту; без него заявку создать нельзя,
-                    если адрес указан.
+                    Адрес ищется по техучёту; если дома там нет — по адресному
+                    справочнику ERP. Без проверки линий заявку можно создать,
+                    выбрав адрес из справочника.
                 </div>
             </div>` : `
             <button type="button" class="tp-ls-btn is-dev"
@@ -16146,11 +16381,14 @@
          * Адрес пустой — можно (заявка без адреса существует).
          * Адрес введён, но дом не выбран — нельзя: проверка не пройдена.
          * Дом выбран — только если в точке есть наши линии.
+         * Адрес из справочника ERP — можно: линии проверить нечем (дома нет
+         * в техучёте), но адрес настоящий и уйдёт в параметры.
          */
         const canSubmit = () => {
             const typed = addr ? addr.value.trim() : '';
             if (!typed) return true;
             if (!picked) return false;
+            if (picked.fromDirectory) return true;
             return !!(lines && (lines.cables || []).length);
         };
 
@@ -16160,7 +16398,13 @@
             // Пока идёт создание, кнопку не трогаем: её disabled ведёт отправка
             if (submit.dataset.busy === '1') return;
             submit.disabled = !ok;
-            submit.title = ok ? '' : 'Сначала выберите адрес с нашими линиями';
+            if (ok) {
+                submit.title = '';
+            } else if (!picked) {
+                submit.title = 'Сначала выберите адрес из списка';
+            } else {
+                submit.title = 'Наших линий по этому адресу нет';
+            }
         };
 
         /** Сброс выбора адреса: текст изменился — старый дом больше не годится. */
@@ -16358,8 +16602,53 @@
             refreshSubmitState();
         };
 
+        /**
+         * Выбор адреса из справочника ERP: техучёт дома не знает.
+         *
+         * Линии проверить нечем (нет координат), но адрес настоящий — уйдёт
+         * в параметр 20 обращения и дочерней заявки. Пускаем такую заявку
+         * осознанно и предупреждаем: без проверки линий оператор решает сам.
+         */
+        const pickDirectoryAddress = (row) => {
+            if (!row) return;
+            const label = (row.cityTitle ? row.cityTitle + ', ' : '')
+                + row.street + ', д. ' + (row.nearest ? row.pickedHouse : row.house);
+            picked = {
+                fromDirectory: true,
+                id: '',
+                title: '',
+                label,
+                lat: null,
+                lon: null,
+                resolved: Object.assign({ ok: true }, row),
+            };
+            lines = null;
+            destroyMap();
+            if (addr) addr.value = label;
+            const nearNote = row.nearest
+                ? 'Дома ' + row.wantedHouse + ' нет в адреске — запишется ближайший '
+                    + row.pickedHouse + '. '
+                : '';
+            setVerdict('is-warn', 'В техучёте этого дома нет, линии проверить нельзя. '
+                + nearNote
+                + 'В параметры обращения и заявки уйдёт адрес из справочника ERP: '
+                + label + '.');
+            refreshSubmitState();
+        };
+
+        /** Строка адреса из справочника ERP в списке под полем адреса. */
+        const dirRowHtml = (row, i) => {
+            const label = (row.cityTitle ? row.cityTitle + ' · ' : '')
+                + row.street + ', д. ' + (row.nearest ? row.pickedHouse : row.house);
+            const note = row.nearest ? 'ближайший, д. ' + (row.pickedHouse || '') : 'из адрески ERP';
+            return `<button type="button" class="tp-ls-pick-row is-dir" data-dir="${i}">
+                    <span class="tp-ls-pick-title">${esc(label)}</span>
+                    <span class="tp-ls-pick-coord">${esc(note)}</span>
+                </button>`;
+        };
+
         /** Список найденных домов под полем адреса. */
-        const renderBuildings = (res) => {
+        const renderBuildings = (res, dir) => {
             if (!addrPick) return;
             if (!res.ok) {
                 addrPick.hidden = true;
@@ -16368,6 +16657,7 @@
             }
             const list = res.buildings || [];
             const noCoords = res.noCoords || [];
+            const dirList = (dir && dir.ok && Array.isArray(dir.list)) ? dir.list : [];
 
             /*
              * Дома без координат не рисуем как обычные: выбрать их нельзя
@@ -16383,6 +16673,38 @@
                 : '';
 
             if (!list.length) {
+                /*
+                 * Техучёт дома не знает — но адрес может быть заведён в
+                 * справочнике ERP (его и показывает параметр 20). Показываем
+                 * такие адреса отдельным списком: заявку создать можно,
+                 * линии не проверяются.
+                 */
+                if (dirList.length) {
+                    addrPick.hidden = false;
+                    addrPick.innerHTML = noCoordsNote
+                        + '<div class="tp-ls-dir-head">'
+                        + (dir && dir.exact
+                            ? 'Адрес из справочника ERP:'
+                            : 'Дома нет ни в техучёте, ни в адреске — ближайшие дома:')
+                        + '</div>'
+                        + dirList.map(dirRowHtml).join('');
+                    addrPick.querySelectorAll('.tp-ls-pick-row.is-dir').forEach((row) => {
+                        row.addEventListener('click', () => {
+                            const r = dirList[Number(row.dataset.dir)];
+                            if (!r) return;
+                            addrPick.hidden = true;
+                            pickDirectoryAddress(r);
+                        });
+                    });
+                    setVerdict('is-warn', noCoords.length
+                        ? 'В техучёте дом есть, но без координат. В справочнике ERP адрес найден — '
+                            + 'выберите его, заявку создать можно.'
+                        : 'В техучёте дома нет — линии не проверить. В справочнике ERP адрес есть: '
+                            + 'выберите его, заявку создать можно.');
+                    refreshSubmitState();
+                    return;
+                }
+
                 // Дома без координат: показать их названия важно, иначе
                 // оператор решит, что дома нет вовсе, и заведёт заявку мимо.
                 if (noCoordsNote) {
@@ -16392,9 +16714,12 @@
                     addrPick.hidden = true;
                     addrPick.innerHTML = '';
                 }
+                const dirMiss = (dir && !dir.ok && dir.message)
+                    ? ' В справочнике ERP: ' + dir.message + '.'
+                    : '';
                 setVerdict('is-bad', noCoords.length
                     ? 'Дом в техучёте есть, но без координат — проверить линии нельзя.'
-                    : 'Дома нет в техучёте — наших линий по этому адресу нет.');
+                    : 'Дома нет в техучёте — наших линий по этому адресу нет.' + dirMiss);
                 refreshSubmitState();
                 return;
             }
@@ -16438,7 +16763,26 @@
                 setVerdict('', 'Ищу адрес…');
                 const res = await ERP.buildingSearch(q);
                 if (token !== searchToken) return; // устаревший ответ
-                renderBuildings(res);
+
+                // Техучёт нашёл дома — обычный путь с проверкой линий.
+                if (res.ok && (res.buildings || []).length) {
+                    renderBuildings(res);
+                    return;
+                }
+
+                /*
+                 * Дома в техучёте нет. Адрес может быть заведён только
+                 * в справочнике ERP — тогда заявку всё равно можно создать,
+                 * просто без проверки линий. Спрашиваем справочник и
+                 * показываем его варианты вторым списком.
+                 */
+                const dir = await ERP.lookupDirectoryCandidates(q).catch(() => null);
+                if (token !== searchToken) return;
+                if (!res.ok && (!dir || !dir.ok)) {
+                    renderBuildings(res);
+                    return;
+                }
+                renderBuildings(res.ok ? res : { ok: true, buildings: [], noCoords: [], truncated: false }, dir);
             }, 400);
         };
 
@@ -16607,7 +16951,7 @@
                 }
 
                 /*
-                 * Адрес в описании — заголовок выбранного дома из техучёта,
+                 * Адрес в описании — выбранный дом (техучёта или справочника ERP),
                  * а не то, что оператор набрал в поле: набранное может быть
                  * огрызком («Южная 19»), а в заявке нужен полный адрес.
                  *
@@ -16638,22 +16982,27 @@
                 say('', '');
 
                 try {
+                    // Адрес из справочника ERP: координат и дома техучёта нет,
+                    // но адрес настоящий — в параметр 20 уйдёт именно он.
+                    const isDir = !!(picked && picked.fromDirectory);
                     const res = await ERP.createStandaloneLineRequest(kind, {
                         description,
                         files: pending.slice(),
                         // Координаты и дом — из техучёта, а не из текста поля
-                        coords: picked ? { lat: picked.lat, lon: picked.lon } : null,
-                        buildingId: picked ? picked.id : '',
+                        coords: picked && !isDir ? { lat: picked.lat, lon: picked.lon } : null,
+                        buildingId: picked && !isDir ? picked.id : '',
                         // Заголовок дома техучёта: по нему ищем адрес в справочнике.
                         // Именно СЫРОЙ title, а не label: parseBuildingTitle
                         // в resolveAddress разбирает формат «, , Город, , Улица, Дом»
                         // по позициям после отбрасывания пустых частей, и на
                         // очищенной строке позиции съезжают — улица попадёт
                         // в город, и дом не найдётся.
-                        addressTitle: picked ? picked.title : '',
+                        addressTitle: picked && !isDir ? picked.title : '',
                         // Результат проверки адрески, показанный в вердикте:
                         // в параметр 20 уйдёт ровно он (точный или ближайший дом).
-                        resolved: picked && picked._tpResolved ? picked._tpResolved : null,
+                        resolved: isDir
+                            ? picked.resolved
+                            : (picked && picked._tpResolved ? picked._tpResolved : null),
                     });
 
                     if (res.ok) {
