@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.94
+// @version      0.72.95
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.94';
+    const SELF_VERSION = '0.72.95';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -201,6 +201,19 @@
     const PROCESS_REASON_SAG = '118:';        // Интернет Провис ВОЛС
 
     /*
+     * «Тарифы и услуги» — тема и причины для подключения/отключения платных
+     * услуг. По схеме от 14.12.2026 подключать и отключать «Белый IP» нужно
+     * обращением: тема 592 = 5, причина 593 = 502 (подключение) или 503
+     * (отключение), услуга 620 = 1 («Белый IP»). ERP применяет действие
+     * к биллингу при закрытии обращения (подсказка самого параметра 620).
+     */
+    const PROCESS_THEME_TARIFFS = '5:';
+    const PROCESS_REASON_SERVICE_ON = '502:';   // Тарифы и услуги Подключение услуги
+    const PROCESS_REASON_SERVICE_OFF = '503:';  // Тарифы и услуги Отключение услуги
+    const PROCESS_PARAM_SERVICE = '620';
+    const PROCESS_SERVICE_WHITE_IP = '1:';
+
+    /*
      * «Загрузить Акт работ/ТМЦ/Фото» — параметр 85.
      *
      * Единственный способ приложить файл к процессу, доступный нашим правам:
@@ -224,6 +237,9 @@
     const PROCESS_PARAM_APPLICANT = '466';
     const PROCESS_PARAM_SOURCE = '465';
     const PROCESS_APPLICANT_NOT_SUBSCRIBER = '2';
+    // Для обращений по договору — «Абонент» (1). Правило типа 28 обычно
+    // подставляет его само, но пишем явно: обращение должно быть от абонента.
+    const PROCESS_APPLICANT_SUBSCRIBER = '1';
 
     /*
      * «Координаты» — параметр 152.
@@ -1948,6 +1964,12 @@
                 body,
             });
             const text = await res.text();
+            // ERP отвечает 500 HTML-страницей Tomcat. В ней нет русских слов
+            // «Ошибка»/«нельзя», поэтому раньше такой ответ считался успехом.
+            if (!res.ok) {
+                const plain = String(text).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+                return { ok: false, id: '', message: plain.slice(0, 200) || ('ERP вернула HTTP ' + res.status) };
+            }
 
             let json = null;
             try { json = JSON.parse(text); } catch (e) { /* не JSON — разберём текстом */ }
@@ -1961,6 +1983,76 @@
             const plain = String(text).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
             const err = plain.match(/(Ошибка|Exception|не найден|запрещено|нельзя)[^.]{0,120}/i);
             return { ok: false, id: '', message: (err ? err[0] : plain).slice(0, 160) };
+        },
+
+        /**
+         * Обращение «Тарифы и услуги»: подключить или отключить «Белый IP».
+         *
+         * По схеме от 14.12.2026 платную услугу «Белый IP» и возврат на серый
+         * IP оформляют не правкой биллинга, а обращением «Контактный центр /
+         * Обращение абонента АО и ТП»:
+         *   тема 592       = «Тарифы и услуги» (5)
+         *   причина 593    = «… Подключение услуги» (502) / «… Отключение» (503)
+         *   услуга 620     = «Белый IP» (1)
+         *   заявитель 466  = «Абонент» (1)
+         *
+         * ERP применяет действие к биллингу ПРИ ЗАКРЫТИИ обращения — это прямая
+         * подсказка параметра 620. Поэтому создаём обращение, заполняем
+         * параметры, сразу закрываем и только потом ждём изменения услуги.
+         *
+         * action: 'connect' | 'disconnect'.
+         * Возвращает { ok, requestId, message }.
+         */
+        async createServiceAppeal(cid, action, opts) {
+            const id = cid || this.contractId();
+            if (!id) return { ok: false, requestId: '', message: 'Нет ID договора' };
+
+            const isConnect = action === 'connect';
+            const o = opts || {};
+            const description = o.description || (isConnect
+                ? 'Подключение услуги «Белый IP»'
+                : 'Отключение услуги «Белый IP» (возврат на серый IP)');
+
+            const created = await this.createProcess(id, {
+                typeId: PROCESS_TYPE_LINE1,
+                description,
+            });
+            if (!created.ok) {
+                return { ok: false, requestId: '', message: created.message || 'обращение не создано' };
+            }
+
+            const requestId = created.id;
+            const steps = [
+                [PROCESS_PARAM_THEME, PROCESS_THEME_TARIFFS, 'тема «Тарифы и услуги»'],
+                [PROCESS_PARAM_REASON,
+                    isConnect ? PROCESS_REASON_SERVICE_ON : PROCESS_REASON_SERVICE_OFF,
+                    isConnect ? 'причина «Подключение услуги»' : 'причина «Отключение услуги»'],
+                [PROCESS_PARAM_SERVICE, PROCESS_SERVICE_WHITE_IP, 'услуга «Белый IP»'],
+                [PROCESS_PARAM_APPLICANT, PROCESS_APPLICANT_SUBSCRIBER, 'заявитель «Абонент»'],
+            ];
+            for (const [paramId, value, label] of steps) {
+                const res = await this.setProcessParam(requestId, paramId, [value]);
+                if (!res.ok) {
+                    return {
+                        ok: false,
+                        requestId,
+                        message: `обращение #${requestId} создано, но ${label} не записалась: `
+                            + (res.message || 'нет ответа'),
+                    };
+                }
+            }
+
+            // Действие ERP выполняет при закрытии: без этого услуга не изменится.
+            const closed = await this.closeProcess(requestId, 'Создано из вкладки «Для ТП»');
+            if (!closed.ok) {
+                return {
+                    ok: false,
+                    requestId,
+                    message: `обращение #${requestId} создано с нужными параметрами, но не закрылось: `
+                        + (closed.message || 'нет ответа') + '; закройте его вручную',
+                };
+            }
+            return { ok: true, requestId, message: '' };
         },
 
         /**
@@ -1993,7 +2085,14 @@
                     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                     body: parts.join('&'),
                 });
+                // 500 = страница Tomcat или текст отказа ERP. Без проверки
+                // статуса jsonVerdict принимал её за успех, и параметр
+                // «записывался» только в отчёте оператору.
                 const text = await res.text();
+                if (!res.ok) {
+                    const plain = String(text).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+                    return { ok: false, message: plain.slice(0, 200) || ('ERP вернула HTTP ' + res.status) };
+                }
                 const verdict = jsonVerdict(text);
                 // Пустой ответ — норма: ERP на успешное сохранение параметра
                 // отдаёт пустое тело, и jsonVerdict считает это ошибкой.
@@ -3292,7 +3391,14 @@
                     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                     body,
                 });
+                // Отказ перехода ERP отдаёт 500-й страницей/текстом, а не JSON.
+                // Раньше её принимали за успех: оператор видел «Готово»,
+                // а обращение оставалось в статусе «Новый».
                 const text = await res.text();
+                if (!res.ok) {
+                    const plain = String(text).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+                    return { ok: false, message: plain.slice(0, 200) || ('ERP вернула HTTP ' + res.status) };
+                }
                 return jsonVerdict(text);
             };
 
@@ -8667,6 +8773,17 @@
      *    закрывается вчерашним числом, чтобы не рвать текущие сутки;
      *  - «обычный» — сервис с публичным адресом, услуга «Публичный IP-адрес»
      *    или «(юрлица)» уже входит в абонплату тарифа.
+     *
+     * С 14.12.2026 подключение/отключение платной услуги и возврат на серый
+     * IP оформляются обращением «Контактный центр / Обращение абонента АО
+     * и ТП» с темой «Тарифы и услуги»: ERP применяет действие к биллингу
+     * при закрытии обращения (см. ERP.createServiceAppeal). «Тестовый»
+     * остаётся прямым действием. Есть два ограничения ERP, проверенных
+     * на тестовом договоре:
+     *  - обращение на подключение проходит, только если у сервиса СЕРЫЙ
+     *    адрес и в тарифе есть цена «Публичного IP»;
+     *  - снять белый IP можно не раньше следующего дня после открытия сервиса.
+     * Ошибки ERP показываем оператору как есть — они объясняют причину.
      */
     /**
      * Единственный расчёт действия кнопки блока «Белый IP».
@@ -8688,42 +8805,80 @@
         const grey = ((st.greyFree || [])[0]) || '';
         const hasWhite = st.ipKind === 'white';
         const hasService = !!st.npay;
-        // В ветках «Тестовый» и «Серый» обработчик кнопки всегда вызывает
-        // removePublicIpService — платная позиция снимается. Оператор обязан
-        // видеть это ДО нажатия: иначе «Навесить серый IP» тихо лишает абонента
-        // услуги, и он перестаёт за неё платить.
-        const dropsService = (kind === 'test' || kind === 'grey') && hasService;
+        const hasInet = !!st.activeInet;
         const noWhitePool = 'Свободных белых адресов в пуле нет — освободите адрес в биллинге.';
 
+        /*
+         * «Серый»: возврат на серый IP теперь тоже обращением «Тарифы и
+         * услуги» (причина 503). Без активного сервиса (или когда и белого
+         * адреса, и услуги уже нет) отключать нечего.
+         */
         if (kind === 'grey') {
+            const hasSomething = hasWhite || hasService;
             return {
-                label: 'Навесить серый IP',
-                canApply: !!grey,
-                hint: grey ? '' : 'Свободных серых адресов в пуле нет — освободите адрес в биллинге.',
-                warn: dropsService
-                    ? 'Услуга «' + serviceName + '» будет снята — абонент перестанет за неё платить.'
-                    : '',
-            };
-        }
-
-        // «С услугой», адрес уже навешен, позиции нет: сервис не пересоздаём,
-        // только добавляем услугу в абонплату — свободный адрес не нужен.
-        if (kind === 'regular' && hasWhite && !hasService) {
-            return {
-                label: 'Подключить услугу «' + serviceName + '»',
-                canApply: true,
-                hint: white ? '' : 'Свободных белых адресов нет, но услугу можно подключить к уже выданному.',
+                label: 'Отключить «Белый IP» (на серый)',
+                canApply: hasInet && hasSomething,
+                hint: !hasInet
+                    ? 'Нет активного сервиса Интернет — отключать нечего.'
+                    : (hasSomething
+                        ? 'Создаётся и закрывается обращение «Отключение услуги» — ERP снимает услугу и белый адрес.'
+                        : 'Белого IP и услуги нет — отключать нечего.'),
                 warn: '',
             };
         }
 
-        // Белый адрес уже выдан: нажатие пересоздаст сервис и выдаст ДРУГОЙ
-        // адрес, оборвав сессию абонента, — «Навесить» здесь было бы обманом.
-        // «Тестовый» вдобавок снимает платную услугу, поэтому подпись говорит
-        // об этом прямо (предупреждение под кнопкой тут не нужно — дубль).
+        /*
+         * «С услугой»: платная услуга оформляется обращением «Тарифы и
+         * услуги» (причина 502). Но ERP принимает его только когда у сервиса
+         * СЕРЫЙ адрес и на тарифе есть цена «Публичного IP». Поэтому:
+         *  • белый адрес + услуга → «Перевыдать адрес» (как раньше);
+         *  • белый адрес есть, услуги нет → обращение ERP отклонит, позицию
+         *    добавляем напрямую (адрес и сессия сохраняются);
+         *  • белого адреса нет → обращение; если сервиса нет, сначала
+         *    создаём его с серым адресом (белый выдаст ERP по обращению).
+         */
+        if (kind === 'regular') {
+            if (hasWhite && hasService) {
+                return {
+                    label: 'Перевыдать адрес',
+                    canApply: !!white,
+                    hint: white ? '' : noWhitePool,
+                    warn: '',
+                };
+            }
+            if (hasWhite) {
+                return {
+                    label: 'Подключить услугу «' + serviceName + '»',
+                    canApply: true,
+                    hint: 'Адрес уже белый — обращение ERP отклонит, услуга добавится в абонплату напрямую.',
+                    warn: '',
+                };
+            }
+            if (hasService) {
+                return {
+                    label: 'Подключить «Белый IP»',
+                    canApply: false,
+                    hint: 'Услуга «' + serviceName + '» подключена, но белого адреса нет — '
+                        + 'разберитесь в биллинге вручную.',
+                    warn: '',
+                };
+            }
+            return {
+                label: 'Подключить «Белый IP»',
+                canApply: hasInet || !!grey,
+                hint: hasInet
+                    ? 'Создаётся и закрывается обращение «Подключение услуги» — ERP выдаст белый IP и услугу.'
+                    : (grey
+                        ? 'Сервиса нет: сначала будет создан сервис с серым адресом, затем обращение.'
+                        : 'Нет свободных серых адресов для сервиса — освободите адрес в биллинге.'),
+                warn: '',
+            };
+        }
+
+        // «Тестовый» — прежнее прямое действие, без обращения.
         if (hasWhite) {
             return {
-                label: (kind === 'test' && hasService)
+                label: hasService
                     ? 'Перевести на тестовый (услуга снимется)'
                     : 'Перевыдать адрес',
                 canApply: !!white,
@@ -8731,15 +8886,11 @@
                 warn: '',
             };
         }
-
-        // Белого адреса нет — обычная выдача из пула. Услуга при этом может
-        // быть уже подключена (абонент на сером IP платит за белый): выдача
-        // тестового её снимет, и об этом надо предупредить.
         return {
             label: 'Навесить белый IP',
             canApply: !!white,
             hint: white ? '' : noWhitePool,
-            warn: dropsService
+            warn: hasService
                 ? 'Услуга «' + serviceName + '» будет снята — абонент перестанет за неё платить.'
                 : '',
         };
@@ -9348,16 +9499,126 @@
         }
 
         /**
+         * Закрыть активные PPPoE/IPoE-сервисы вчерашним числом.
+         *
+         * Логин занят ими же, поэтому без закрытия новый сервис с тем же
+         * логином не создать. Сервисы с состоянием «удален» пропускаем:
+         * в дереве они значатся открытыми, но в биллинге их уже нет,
+         * и serviceUpdate по ним отвечает «Сервис не найден».
+         */
+        const closeActiveInetServices = async (cid) => {
+            const alive = (await ERP.services(cid)).list
+                .filter((s) => /^(PPPoE|IPoE)$/i.test(s.type || '') && isAliveService(s))
+                .filter((s) => s.id);
+            const closeFailed = [];
+            for (let i = 0; i < alive.length; i++) {
+                try {
+                    // Закрываем вчерашним числом — это правило биллинга,
+                    // а не ошибка: сервис, открытый и закрытый в один день,
+                    // получает период вида «11.11 - 10.11», и это нормально.
+                    const closed = await ERP.closeService(cid, alive[i].id, yesterdayRu());
+                    // Биллинг может ответить 200 с ошибкой в теле — раньше
+                    // это молча проглатывалось, и старый сервис оставался
+                    // открытым, блокируя логин для нового.
+                    if (!closed.ok || /BGException|Подходящий ip ресурс|не найден/i.test(String(closed.text || ''))) {
+                        closeFailed.push(alive[i].id);
+                    }
+                } catch (e) {
+                    closeFailed.push(alive[i].id);
+                }
+            }
+            if (alive.length && closeFailed.length === alive.length) {
+                return {
+                    ok: false,
+                    message: 'Не удалось закрыть текущий сервис — адрес не навешен. '
+                        + 'Проверьте сервис в биллинге вручную.',
+                };
+            }
+            return { ok: true, message: '' };
+        };
+
+        /**
+         * Создать сервис Интернет с указанным адресом (addrFrom).
+         *
+         * Общий шаг для «Тестового», «Перевыдать адрес» и случая «сначала
+         * сервис, потом обращение». Ошибки биллинга переводим на человеческий
+         * язык: стектрейс с «at ru.bgcrm…» оператору ничего не даёт.
+         */
+        const createInetService = async (opts) => {
+            const o = opts || {};
+            const state = o.state || {};
+            const creds = state.creds || {};
+            const pwdEl = panel.querySelector('.tp-whiteip-password');
+            // Пароль берём из поля, а не из состояния: оператор мог его
+            // поправить. Пустое поле — тоже валидный выбор, тогда биллинг
+            // сгенерирует пароль сам (generatePassword=1 в createService).
+            const password = pwdEl ? pwdEl.value.trim() : (creds.password || '');
+
+            const res = await ERP.createService(o.cid, {
+                typeId: o.isIpoe ? 2 : 1,   // 1 = PPPoE, 2 = IPoE
+                login: creds.login || '',
+                password,
+                mac: o.mac,
+                // Адрес передаём всегда: пустой addrFrom биллинг принимает,
+                // но адрес не выдаёт — сервис остаётся с 0.0.0.0 и заглушкой
+                // «[IpAddress:null]» в дереве.
+                addr: o.addr,
+                deviceId: o.deviceId,
+                comment: o.comment,
+            });
+            if (res.ok) return { ok: true, message: '' };
+
+            const raw = String(res.text || '');
+            const known = [
+                [/Подходящий ip ресурс не найден/i,
+                    `Адрес ${o.addr} занят или не входит в пул для этого типа подключения — обновите блок`],
+                [/Логин .* уже используется/i,
+                    'Логин занят активным сервисом — он не закрылся, повторите нажатие'],
+                [/Категория IP-ресурса не найдена/i,
+                    'У устройства не настроена категория IP-ресурсов (IPoE требует BRAS-004)'],
+            ];
+            const hit = known.find(([re]) => re.test(raw));
+            return { ok: false, message: hit ? hit[1] : 'Биллинг отказал: ' + raw.slice(0, 120) };
+        };
+
+        /**
+         * Дождаться, пока ERP применит действие из закрытого обращения.
+         *
+         * Обращение по услуге закрывается сразу, а биллинг ERP меняет следом:
+         * поэтому опрашиваем услугу «Публичный IP» (npay) и адрес активного
+         * сервиса. Шаги нарастают: первые секунды — часто, дальше реже,
+         * максимум ~60 секунд.
+         */
+        const waitForWhiteIpService = async (panel, wantConnected) => {
+            const cid = panel.dataset.contractId;
+            const state = panel._tpWhiteIp || {};
+            const isLegal = state.personType === 'legal';
+            const steps = [0, 1000, 2000, 3000, 5000, 8000, 12000, 18000, 25000, 35000, 45000, 60000];
+            let prev = 0;
+            for (let i = 0; i < steps.length; i += 1) {
+                const wait = steps[i] - prev;
+                if (wait > 0) await sleep(wait);
+                prev = steps[i];
+                try {
+                    const npay = await findPublicIpNpayService(cid, isLegal);
+                    const inet = await ERP.activeInetService(cid).catch(() => null);
+                    const hasWhite = !!(inet && isPublicIp(inet.addr));
+                    if (wantConnected ? (!!npay && hasWhite) : (!npay && !hasWhite)) return true;
+                } catch (e) { /* сеть моргнула — попробуем ещё раз */ }
+            }
+            return false;
+        };
+
+        /**
          * Единое действие блока. Что именно произойдёт, решает селект «Тип»:
          *
-         *   Тестовый   — публичный адрес без позиции в абонплате (выдача на пробу);
-         *   С услугой  — публичный адрес + «Публичный IP» в абонплате;
-         *   Серый      — возврат на серый адрес, услуга снимается.
+         *   Тестовый   — публичный адрес без позиции в абонплате (прямое действие);
+         *   С услугой  — платная услуга через обращение «Тарифы и услуги» (502);
+         *   Серый      — возврат на серый IP через обращение «Отключение услуги» (503).
          *
          * Особый случай: белый адрес уже навешен, услуги нет, выбран
-         * «С услугой». Тогда сервис НЕ пересоздаётся — адрес уже работает,
-         * рвать сессию абонента незачем. Достаточно добавить позицию в
-         * абонплату. Раньше для этого была отдельная кнопка «Подключить услугу».
+         * «С услугой». Сервис НЕ пересоздаётся — адрес уже работает, рвать
+         * сессию абонента незачем. Обращение подключает только услугу.
          */
         btn.addEventListener('click', async () => {
             const state = panel._tpWhiteIp || {};
@@ -9376,11 +9637,127 @@
                 ? (devEl ? devEl.value : (state.ipoeDeviceId || ''))
                 : (state.pppoeDeviceId || (devEl ? devEl.value : ''));
 
-            // ---- услуга без пересоздания сервиса
-            //
-            // Белый адрес уже навешен, услуги нет, выбрано «С услугой»:
-            // добавляем только позицию в абонплате. Это самый частый путь —
-            // адрес выдали тестом, абонент согласился платить.
+            /*
+             * ---- платная услуга и возврат на серый IP: обращение ERP
+             *
+             * С 14.12.2026 подключение/отключение «Белого IP» делается не
+             * правкой биллинга, а обращением «Тарифы и услуги» (тема 5,
+             * причина 502/503, услуга 1). Обращение сразу закрываем: действие
+             * ERP выполняет при закрытии, затем ждём фактического изменения.
+             *
+             * Если белого адреса ещё нет, сначала создаём сервис с белым
+             * адресом (как «Тестовый»): без сервиса обращение не выполнится.
+             */
+            const appealKind = isGrey ? 'disconnect'
+                : (kind === 'regular' && !state.npay && state.ipKind !== 'white' ? 'connect' : '');
+            if (appealKind) {
+                if (isGrey && !state.activeInet) {
+                    say('is-bad', 'Нет активного сервиса Интернет — отключать нечего.');
+                    return;
+                }
+                btn.disabled = true;
+                say('', 'Создаю обращение…');
+                try {
+                    const manual = ' Создайте сервис вручную на вкладке «Услуги»: /user/contract_bill#3';
+                    /*
+                     * Подключение «Белого IP» обращением работает, только когда
+                     * сервис уже есть и адрес у него серый: на белый адрес ERP
+                     * отвечает «У сервиса уже белый адрес», а без сервиса —
+                     * «не подключить». Поэтому здесь создаём сервис именно
+                     * с серым адресом (не с белым!) — белый выдаст ERP.
+                     */
+                    if (appealKind === 'connect' && !state.activeInet) {
+                        if (!deviceId) {
+                            say('is-bad', (isIpoe ? 'Не найдено устройство BRAS-004.' : 'Не найдена папка PPPoE.')
+                                + manual);
+                            btn.disabled = false;
+                            return;
+                        }
+                        const macEl = panel.querySelector('.tp-whiteip-mac');
+                        const macRaw = isIpoe ? ((macEl && macEl.value) || '').trim() : '';
+                        const mac = normalizeMac(macRaw)
+                            || normalizeMac((state.activeInet && state.activeInet.mac) || '');
+                        if (isIpoe && !mac) {
+                            say('is-bad', (macRaw
+                                ? 'MAC должен содержать 12 hex-символов, например a4ba.7002.8a61.'
+                                : 'Укажите MAC роутера.') + manual);
+                            btn.disabled = false;
+                            return;
+                        }
+
+                        const cats = await ERP.freeIpList(cid, isIpoe ? 2 : 1).catch(() => []);
+                        const addr = ((cats || [])
+                            .filter((c) => !c.isWhite)
+                            .flatMap((c) => c.ips)
+                            .filter((ip) => !isPublicIp(ip))[0]) || '';
+                        if (!addr) {
+                            say('is-bad', 'В сером пуле нет свободных адресов — освободите адрес в биллинге.');
+                            btn.disabled = false;
+                            return;
+                        }
+
+                        const closed = await closeActiveInetServices(cid)
+                            .catch(() => ({ ok: false, message: 'Ошибка закрытия текущего сервиса.' }));
+                        if (!closed.ok) {
+                            say('is-bad', closed.message + manual);
+                            btn.disabled = false;
+                            return;
+                        }
+                        const made = await createInetService({
+                            cid,
+                            state,
+                            isIpoe,
+                            deviceId,
+                            mac,
+                            addr,
+                            comment: 'Серый IP (под белый по обращению)',
+                        });
+                        if (!made.ok) {
+                            say('is-bad', made.message + manual);
+                            btn.disabled = false;
+                            return;
+                        }
+                        say('', 'Сервис с серым адресом создан. Создаю обращение…');
+                    }
+
+                    const ap = await ERP.createServiceAppeal(cid, appealKind);
+                    if (!ap.ok) {
+                        say('is-bad', ap.message);
+                        btn.disabled = false;
+                        return;
+                    }
+
+                    say('', 'Обращение #' + ap.requestId + ' закрыто. '
+                        + 'Жду, пока ERP применит услугу…');
+                    const changed = await waitForWhiteIpService(panel, appealKind === 'connect');
+                    if (!changed) {
+                        say('is-warn', 'Обращение #' + ap.requestId + ' создано и закрыто, '
+                            + 'но услуга пока не изменилась. Проверьте блок позже — '
+                            + 'обращение уже в очереди.');
+                        btn.disabled = false;
+                        return;
+                    }
+
+                    if (panel._tpPwdCache) panel._tpPwdCache.delete(cid);
+                    say('is-ok', (appealKind === 'connect'
+                        ? 'Услуга «' + label + '» подключена'
+                        : 'Белый IP отключён, абонент на сером IP')
+                        + ' (обращение #' + ap.requestId + ').');
+                    refreshAfterIpChange(panel, appealKind === 'connect' ? 'white' : 'grey')
+                        .catch(() => {});
+                } catch (e) {
+                    say('is-bad', 'Ошибка: ' + (e.message || e));
+                    btn.disabled = false;
+                }
+                return;
+            }
+
+            /*
+             * Белый адрес уже выдан, а услуги в абонплате нет. Обращение тут
+             * не подходит: ERP отвечает «У сервиса уже белый адрес» и ничего
+             * не подключает. Единственный рабочий путь — добавить позицию
+             * напрямую, не пересоздавая сервис: адрес и сессия сохраняются.
+             */
             if (kind === 'regular' && state.ipKind === 'white' && !state.npay) {
                 btn.disabled = true;
                 say('', 'Подключаю услугу…');
@@ -9402,6 +9779,8 @@
                 return;
             }
 
+            // ---- ниже — прежние прямые действия: «Тестовый» и «Перевыдать адрес».
+
             if (!deviceId) {
                 say('is-bad', isIpoe ? 'Не найдено устройство BRAS-004' : 'Не найдена папка PPPoE');
                 return;
@@ -9421,7 +9800,7 @@
             }
 
             btn.disabled = true;
-            say('', isGrey ? 'Навешиваю серый IP…' : 'Выполняется…');
+            say('', kind === 'test' ? 'Навешиваю белый IP…' : 'Перевыдаю адрес…');
 
             try {
                 // ---- адрес берём заново, прямо перед созданием
@@ -9431,104 +9810,47 @@
                 // ip ресурс не найден». Это же снимает нужду показывать адрес
                 // в форме — он всегда актуальный первый свободный.
                 const cats = await ERP.freeIpList(cid, isIpoe ? 2 : 1).catch(() => []);
-                const pool = isGrey
-                    ? (cats || []).filter((c) => !c.isWhite).flatMap((c) => c.ips)
-                        .filter((ip) => !isPublicIp(ip))
-                    : (cats || []).filter((c) => c.isWhite).flatMap((c) => c.ips);
-                const addr = pool[0] || '';
+                const addr = ((cats || [])
+                    .filter((c) => c.isWhite)
+                    .flatMap((c) => c.ips)[0]) || '';
                 if (!addr) {
-                    say('is-bad', isGrey
-                        ? 'В сером пуле нет свободных адресов — освободите адрес в биллинге'
-                        : 'В белом пуле нет свободных адресов');
-                    btn.disabled = true;
+                    say('is-bad', 'В белом пуле нет свободных адресов — освободите адрес в биллинге.');
+                    btn.disabled = false;
                     return;
                 }
-                if (!isGrey && addrInput) addrInput.value = addr;
+                if (addrInput) addrInput.value = addr;
 
-                // ---- закрываем активные сервисы вчерашним числом
-                //
-                // Логин занят ими же, поэтому без закрытия новый сервис с тем же
-                // логином не создать. Сервисы с состоянием «удален» пропускаем:
-                // в дереве они значатся открытыми, но в биллинге их уже нет,
-                // и serviceUpdate по ним отвечает «Сервис не найден».
-                const alive = (await ERP.services(cid)).list
-                    .filter((s) => /^(PPPoE|IPoE)$/i.test(s.type || '') && isAliveService(s));
-                const closeFailed = [];
-                for (let i = 0; i < alive.length; i++) {
-                    const sid = alive[i].id;
-                    if (!sid) continue;
-                    try {
-                        // Закрываем вчерашним числом — это правило биллинга,
-                        // а не ошибка: сервис, открытый и закрытый в один день,
-                        // получает период вида «11.11 - 10.11», и это нормально.
-                        const closed = await ERP.closeService(cid, sid, yesterdayRu());
-                        // Биллинг может ответить 200 с ошибкой в теле — раньше
-                        // это молча проглатывалось, и старый сервис оставался
-                        // открытым, блокируя логин для нового.
-                        if (!closed.ok || /BGException|Подходящий ip ресурс|не найден/i.test(String(closed.text || ''))) {
-                            closeFailed.push(sid);
-                        }
-                    } catch (e) {
-                        closeFailed.push(sid);
-                    }
-                }
-                if (closeFailed.length && closeFailed.length === alive.filter((s) => s.id).length) {
-                    say('is-bad', 'Не удалось закрыть текущий сервис — адрес не навешен. '
-                        + 'Проверьте сервис в биллинге вручную.');
+                const closed = await closeActiveInetServices(cid)
+                    .catch(() => ({ ok: false, message: 'Ошибка закрытия текущего сервиса.' }));
+                if (!closed.ok) {
+                    say('is-bad', closed.message);
                     btn.disabled = false;
                     return;
                 }
 
-                // ---- новый сервис
-                //
-                // Пароль берём из поля, а не из состояния: оператор мог его
-                // поправить. Пустое поле — тоже валидный выбор, тогда биллинг
-                // сгенерирует пароль сам (generatePassword=1 в createService).
-                const creds = state.creds || {};
-                const pwdEl = panel.querySelector('.tp-whiteip-password');
-                const password = pwdEl ? pwdEl.value.trim() : (creds.password || '');
-
-                const res = await ERP.createService(cid, {
-                    typeId: isIpoe ? 2 : 1,   // 1 = PPPoE, 2 = IPoE
-                    login: creds.login || '',
-                    password,
-                    mac,
-                    // Адрес передаём и для белого, и для серого: пустой addrFrom
-                    // биллинг принимает, но адрес не выдаёт — сервис остаётся
-                    // с 0.0.0.0 и заглушкой «[IpAddress:null]» в дереве.
-                    addr,
+                const made = await createInetService({
+                    cid,
+                    state,
+                    isIpoe,
                     deviceId,
-                    comment: isGrey ? 'Серый IP'
-                        : (kind === 'test' ? 'Тестовый белый IP'
-                            : (isLegal ? 'Белый IP (юрлица)' : 'Белый IP')),
+                    mac,
+                    addr,
+                    comment: kind === 'test' ? 'Тестовый белый IP'
+                        : (isLegal ? 'Белый IP (юрлица)' : 'Белый IP'),
                 });
-                if (!res.ok) {
-                    // Ошибку биллинга показываем человеческим языком: стектрейс
-                    // с «at ru.bgcrm...» оператору ничего не даёт.
-                    const raw = String(res.text || '');
-                    const known = [
-                        [/Подходящий ip ресурс не найден/i,
-                            `Адрес ${addr} занят или не входит в пул для этого типа подключения — обновите блок`],
-                        [/Логин .* уже используется/i,
-                            'Логин занят активным сервисом — он не закрылся, повторите нажатие'],
-                        [/Категория IP-ресурса не найдена/i,
-                            'У устройства не настроена категория IP-ресурсов (IPoE требует BRAS-004)'],
-                    ];
-                    const hit = known.find(([re]) => re.test(raw));
-                    say('is-bad', hit ? hit[1] : 'Биллинг отказал: ' + raw.slice(0, 120));
+                if (!made.ok) {
+                    say('is-bad', made.message);
                     btn.disabled = false;
                     return;
                 }
 
                 // ---- позиция «Публичный IP» в абонплате
                 //
-                // Белый IP — это два действия в биллинге: сервис Inet с адресом
-                // и позиция в «Абонентской плате» (npay). Без второй адрес
-                // работает, но не тарифицируется. При снятии белого услугу
-                // всегда убираем: если абонент отказался от адреса, он не должен
-                // за него платить.
+                // «Тестовый» снимает платную услугу напрямую (как раньше).
+                // «Перевыдать адрес» услугу не трогает: её судьбой управляет
+                // обращение, если оператор захочет её снять.
                 let note = '';
-                if (isGrey || kind === 'test') {
+                if (kind === 'test') {
                     const removed = await removePublicIpService(cid, isLegal);
                     if (!removed.ok) {
                         note = ' · услугу «' + label + '» отключить не удалось: '
@@ -9536,22 +9858,15 @@
                     } else if (state.npay) {
                         note = ' · услуга «' + label + '» отключена';
                     }
-                } else {
-                    const added = await addPublicIpService(cid, isLegal);
-                    note = added.ok
-                        ? ' · услуга «' + label + '» ' + (added.message || 'подключена')
-                        : ' · услугу «' + label + '» подключить не удалось: '
-                            + (added.message || 'причина неизвестна');
                 }
 
-                say('is-ok', 'Готово: ' + (isGrey ? 'серый IP ' + addr : 'белый IP ' + addr)
-                    + note + ' — обновляю список');
+                say('is-ok', 'Готово: белый IP ' + addr + note + ' — обновляю список');
                 // Пароль мог быть изменён в поле, а блок «Доступы» берёт его
                 // из кэша — без сброса он показывал бы старое значение.
                 if (panel._tpPwdCache) panel._tpPwdCache.delete(cid);
                 // Ждём, пока биллинг применит сервис, и обновляем всё: панель,
                 // вкладки ERP («Интернет» показывает то же дерево сервисов).
-                refreshAfterIpChange(panel, isGrey ? 'grey' : 'white').catch(() => {});
+                refreshAfterIpChange(panel, 'white').catch(() => {});
             } catch (e) {
                 say('is-bad', 'Ошибка: ' + (e.message || e));
                 btn.disabled = false;
