@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.104
+// @version      0.72.105
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.104';
+    const SELF_VERSION = '0.72.105';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -14459,49 +14459,61 @@
      * Сбор всех цифр панели.
      *
      * Возвращает:
-     *   inWork      — открытые процессы на мне со статусом «В работе»
-     *   unhandled   — нераспределённые (пустые «Исполнители») в очередях + мои непринятые
-     *   doneToday   — закрытые мной сегодня
-     *   queues      — [{ id, name, rows, unassigned, byExecutor }]
-     *   mine        — мои открытые процессы
+     *   inWork         — открытые процессы в работе (очереди линии + мои)
+     *   unhandled      — нераспределённые в очередях + мои непринятые
+     *   unassignedTotal / mineNew — части unhandled по отдельности
+     *   doneToday      — уникальные процессы, закрытые сегодня (очереди + мои);
+     *                    один и тот же набор используется в шапке и раскрывашке
+     *   doneByExec     — разбивка doneToday по исполнителям (соисполнитель
+     *                    учитывается у каждого, поэтому сумма может быть больше)
+     *   queues         — [{ id, name, rows, openTotal, openKnown, openComplete, ... }]
+     *   mine           — мои открытые процессы
      */
     async function loadProcessPanel() {
         const roles = processPanel.roles || { known: false };
         const queues = procQueues(roles);
         const today = todayRu();
 
-        // Для руководителя нужны и ЗАКРЫТЫЕ процессы за сегодня: очередь с
-        // openClose=open отдаёт только открытые, и при пустых очередях
-        // раскрывашка показывала «Открытых процессов нет» — оператор не видел
-        // работы своих людей. Берём «все» и фильтруем по дате закрытия сами:
-        // параметра «за сегодня» у очереди нет.
+        // Для руководителя нужны и открытые, и ЗАКРЫТЫЕ за сегодня.
+        //
+        // Раньше очередь читалась одним запросом «все статусы» (10 строк), и
+        // по этой смешанной странице судили, есть ли открытые процессы. Если
+        // в первые 10 попадали только закрытые, панель писала «Открытых
+        // процессов нет», хотя открытые просто не поместились в выборку.
+        // Теперь открытые читаются отдельным запросом: у него и точный
+        // «Записей: N» по открытым, и правильный список. Закрытые берём
+        // отдельной короткой выборкой — параметра «за сегодня» у очереди нет.
         const wantClosed = roles.isHead || !roles.known;
 
         /*
-         * Нагрузка. Один проход — три запроса:
+         * Нагрузка. Один проход — по два запроса на очередь и два «моих»:
          *   • мои открытые  — 1 страница;
          *   • мои закрытые  — 1 страница;
-         *   • очередь       — 1 страница, только у руководителя.
+         *   • очередь, только открытые — до 100 строк;
+         *   • очередь, все статусы      — 10 строк, только для закрытых.
          *
-         * Размер страницы очереди — главный рычаг, а не период опроса.
+         * Размер страницы — главный рычаг, а не период опроса.
          * Замерено на живой базе (очередь 54, 160 записей):
          *   pageSize=50 → 84 КБ и 548 мс
          *   pageSize=25 → 47 КБ и 376 мс
          *   pageSize=10 → ~20 КБ и ~150 мс
-         * Для «завершено сегодня» и «не распределено» хватает 10 строк:
-         * ERP отдаёт записи от новых к старым, а сегодняшние закрытые —
-         * это всегда самые свежие. Раньше стояло 50, и один тик тянул 84 КБ.
+         * Открытых в очереди обычно немного, поэтому запрос «только открытые»
+         * с большим pageSize всё равно вернёт только их. «Все статусы» для
+         * закрытых по-прежнему ограничены 10 строками: ERP отдаёт записи от
+         * новых к старым, а сегодняшние закрытые — самые свежие.
          *
          * Очередь читаем ТОЛЬКО руководителям: оператору она нужна лишь для
          * «не отработаны», а это число он видит и без обхода очереди — его
          * собственные непринятые приходят из «Моих процессов».
          */
-        const queueOpts = wantClosed
-            ? { openClose: '', maxPages: 1, pageSize: 10 }
-            : { openClose: 'open', maxPages: 1, pageSize: 10 };
+        const openQueueOpts = { openClose: 'open', maxPages: 1, pageSize: 100 };
+        const closedQueueOpts = { openClose: '', maxPages: 1, pageSize: 10 };
 
         const queuePromises = wantClosed
-            ? queues.map((q) => ERP.queueRows(q, queueOpts).catch(() => null))
+            ? queues.map((q) => Promise.all([
+                ERP.queueRows(q, openQueueOpts).catch(() => null),
+                ERP.queueRows(q, closedQueueOpts).catch(() => null),
+            ]))
             : queues.map(() => Promise.resolve(null));
 
         const [openMine, closedMine, ...queueAll] = await Promise.all([
@@ -14524,17 +14536,42 @@
         const prevQueues = prev.queues || [];
 
         const queueAllSafe = queueAll.map((d, i) => {
-            if (d) return d;
-            const old = prevQueues[i];
-            return old ? { rows: old.rows || [], total: old.total || 0 } : { rows: [], total: 0 };
-        });
+            const old = prevQueues[i] || null;
+            const oldRows = (old && old.rows) || [];
+            const openRes = d ? d[0] : null;
+            const closedRes = d ? d[1] : null;
 
-        // В режиме «все» строки содержат и закрытые — делим по статусу.
-        const queueData = queueAllSafe.map((d) => ({
-            total: (d.rows || []).filter((r) => !/заверш|закрыт/i.test(r.status || '')).length,
-            rows: (d.rows || []).filter((r) => !/заверш|закрыт/i.test(r.status || '')),
-        }));
-        const allData = queueAllSafe;
+            // Открытые: при сбое — прошлый список и прошлое «Записей: N».
+            const openRows = openRes
+                ? (openRes.rows || []).filter((r) => !/заверш|закрыт/i.test(r.status || ''))
+                : oldRows;
+            const oldOpenTotal = old && Number.isFinite(Number(old.openTotal))
+                ? Number(old.openTotal)
+                : oldRows.length;
+            const openTotal = openRes
+                ? Math.max(Number(openRes.total) || 0, openRows.length)
+                : oldOpenTotal;
+            const openKnown = !!openRes || !!old;
+
+            // Закрытые за сегодня: при сбое — прошлый разбор.
+            let closedRows;
+            if (closedRes) {
+                closedRows = (closedRes.rows || []).filter((r) => {
+                    const d2 = String(r.closed || '').trim();
+                    // В очереди дата короче: «09.11.26 11:50», а не «09.11.2026»
+                    return d2.startsWith(today) || d2.startsWith(shortTodayRu());
+                });
+            } else {
+                closedRows = (old && old.closedRows) || [];
+            }
+
+            return {
+                rows: openRows,
+                openTotal,
+                openKnown,
+                closedRows,
+            };
+        });
 
         // Открытые процессы на мне: при сбое — прошлый список
         const mineOpen = openMine
@@ -14553,7 +14590,16 @@
         }
 
         const queueInfo = queues.map((id, i) => {
-            const rows = (queueData[i] && queueData[i].rows) || [];
+            const safe = queueAllSafe[i] || {
+                rows: [],
+                openTotal: 0,
+                openKnown: false,
+                closedRows: [],
+            };
+            const rows = safe.rows || [];
+            const openTotal = Number(safe.openTotal) || 0;
+            const openKnown = safe.openKnown !== false;
+            const openComplete = openKnown && rows.length >= openTotal;
             const byExecutor = new Map();
             let unassigned = 0;
             let inWork = 0;
@@ -14573,11 +14619,7 @@
             // Закрытые за сегодня по этой очереди — с разбивкой по операторам.
             // Именно этого не хватало: при пустых открытых очередях руководитель
             // видел «Открытых процессов нет» и не понимал, кто что сделал.
-            const closedRows = ((allData[i] && allData[i].rows) || []).filter((r) => {
-                const d = String(r.closed || '').trim();
-                // В очереди дата короче: «09.11.26 11:50», а не «09.11.2026»
-                return d.startsWith(today) || d.startsWith(shortTodayRu());
-            });
+            const closedRows = safe.closedRows || [];
             const closedByExec = new Map();
             closedRows.forEach((r) => {
                 // У процесса бывает несколько исполнителей через запятую —
@@ -14594,7 +14636,12 @@
                 rows,
                 inWork,
                 total: rows.length,
-                declared: (queueData[i] && queueData[i].total) || rows.length,
+                // declared — сколько ВСЕГО открытых в очереди по «Записей: N».
+                // total — сколько открытых реально загружено (до 100 строк).
+                declared: openTotal,
+                openTotal,
+                openComplete,
+                openKnown,
                 unassigned,
                 closedRows,
                 closedByExec: Array.from(closedByExec.entries())
@@ -14632,24 +14679,56 @@
         // Мои непринятые: открытые процессы на мне, которые ещё «Новый»
         const mineNew = mineOpen.filter((p) => /нов(ый|ые)/i.test(p.status || '')).length;
 
-        // «Завершено сегодня» — по очередям, а не по «Моим процессам».
+        // «Завершено сегодня» — ОДИН набор ID для кнопки и раскрывашки.
         //
-        // Раньше считалось только личное: у руководителя счётчик показывал 0,
-        // хотя его операторы закрыли за день десяток процессов. У оператора
-        // цифра та же, потому что в его очередь попадают только его процессы.
-        // ID в наборе — чтобы процесс не посчитался дважды, если он есть
-        // и в очереди, и в «Моих процессах».
-        const doneIds = new Set();
+        // Раньше цифра на кнопке считалась по объединению очередей и «Моих
+        // процессов», а раскрывашка складывала только closedRows очередей —
+        // получались разные числа в шапке и в списке. Теперь и там, и там
+        // используется doneById, а имена исполнителей собираются из того же
+        // набора. Соисполнители (через запятую) учитываются у каждого.
+        const myName = processPanel.myName || '';
+        const doneById = new Map();
         queueInfo.forEach((q) => {
-            (q.closedRows || []).forEach((r) => doneIds.add(String(r.id)));
+            (q.closedRows || []).forEach((r) => {
+                const id = String(r.id);
+                let rec = doneById.get(id);
+                if (!rec) {
+                    rec = { id, names: new Set() };
+                    doneById.set(id, rec);
+                }
+                const names = String(r.executor || '').split(/\s*,\s*/).filter(Boolean);
+                (names.length ? names : ['(без исполнителя)']).forEach((n) => rec.names.add(n));
+            });
         });
         mineClosed.forEach((p) => {
             const d = String(p.closed || '').trim();
-            if (d.startsWith(today)) doneIds.add(String(p.id));
+            if (!d.startsWith(today)) return;
+            const id = String(p.id);
+            let rec = doneById.get(id);
+            if (!rec) {
+                rec = { id, names: new Set() };
+                doneById.set(id, rec);
+            }
+            // «Мои процессы» не отдают исполнителя. Если процесс не пришёл
+            // из очереди (или там пустой исполнитель), его закрыл я.
+            if (myName) {
+                rec.names.delete('(без исполнителя)');
+                rec.names.add(myName);
+            } else if (!rec.names.size) {
+                rec.names.add('Мои процессы');
+            }
         });
-        // Свёрнутая панель закрытые не запрашивает — берём прошлое значение.
-        // Иначе счётчик «завершено» мигал бы нулём между полными опросами.
-        const doneToday = doneIds.size;
+        const doneToday = doneById.size;
+        const doneByExecMap = new Map();
+        doneById.forEach((rec) => {
+            rec.names.forEach((name) => {
+                doneByExecMap.set(name, (doneByExecMap.get(name) || 0) + 1);
+            });
+        });
+        const doneByExec = Array.from(doneByExecMap.entries())
+            .map(([name, count]) => ({ name, count }))
+            .sort((a, b) => b.count - a.count);
+        const doneExecSum = doneByExec.reduce((s, o) => s + o.count, 0);
 
         // «Моё» отдельно от «отдела».
         //
@@ -14668,7 +14747,6 @@
         // ВАЖНО: сюда добавляем ТОЛЬКО закрытые. Раньше в этот же набор
         // попадали и процессы «в работе» — и счётчик «завершено сегодня»
         // считал незакрытые процессы. Проверка на closed обязательна.
-        const myName = processPanel.myName || '';
         if (myName) {
             queueInfo.forEach((q) => {
                 (q.closedRows || []).forEach((r) => {
@@ -14677,12 +14755,29 @@
             });
         }
 
+        // «Не отработаны» на кнопке — сумма двух разных источников. Держим
+        // их отдельно, чтобы руководитель видел, сколько лежит в очередях,
+        // а сколько упало лично ему.
+        const unassignedTotal = queueInfo.reduce((s, q) => s + q.unassigned, 0);
+        const queuesLoaded = queueInfo.reduce((s, q) => s + q.rows.length, 0);
+        const queuesOpenTotal = queueInfo.reduce((s, q) => s + q.openTotal, 0);
+        const queuesUnknown = queueInfo.some((q) => !q.openKnown);
+        const queuesPartial = queueInfo.some((q) => q.openKnown && !q.openComplete);
+
         return {
             inWork,
             myInWork,
-            unhandled: queueInfo.reduce((s, q) => s + q.unassigned, 0) + mineNew,
+            unhandled: unassignedTotal + mineNew,
+            unassignedTotal,
+            mineNew,
             doneToday,
             myDone: myDoneIds.size,
+            doneByExec,
+            doneExecSum,
+            queuesLoaded,
+            queuesOpenTotal,
+            queuesUnknown,
+            queuesPartial,
             queues: queueInfo,
             mine: mineOpen,
             // Закрытые на мне — для следующего тика при сбое сети
@@ -14862,7 +14957,7 @@
     function procRenderCounters(data) {
         const box = document.querySelector('.tp-pp-panel');
         if (!box || !data) return;
-        const set = (key, value, isBad, mine, total, mineTitle, totalTitle) => {
+        const set = (key, value, isBad, mine, total, mineTitle, totalTitle, extra) => {
             const item = box.querySelector(`.tp-pp-item[data-k="${key}"]`);
             if (!item) return;
             const num = item.querySelector('.tp-pp-num');
@@ -14877,10 +14972,31 @@
             item.title = Number.isFinite(mine) && Number.isFinite(total)
                 ? `${totalTitle} · всего ${total}, из них моих ${mine}`
                 : totalTitle;
+            if (extra) item.title += ` · ${extra}`;
         };
+        const roles = data.roles || {};
+        const isOperator = !!roles.known && !roles.isHead;
+        const queueNote = data.queuesUnknown
+            ? 'очереди недоступны'
+            : (data.queuesPartial
+                ? `по очередям загружено ${data.queuesLoaded} из ${data.queuesOpenTotal} открытых`
+                : '');
+
+        if (isOperator) {
+            // У оператора очередей нет: все три цифры — только его процессы.
+            set('inwork', data.inWork, false, null, null, '', 'В работе у меня');
+            set('unhandled', data.unhandled, true, null, null, '', 'Мои новые процессы');
+            set('done', data.doneToday, false, null, null, '', 'Завершено мной сегодня');
+            return;
+        }
+
+        // Руководителю важно не только число, но и из чего оно сложилось:
+        // «не отработаны» — это очередь (не распределено) + личные новые.
         set('inwork', data.inWork, false, data.myInWork, data.inWork,
-            'В работе у меня', 'Процессы в работе');
-        set('unhandled', data.unhandled, true, null, null, '', 'Не распределено в очередях + мои непринятые');
+            'В работе у меня', 'Процессы в работе', queueNote);
+        set('unhandled', data.unhandled, true, null, null, '',
+            `Не отработаны: не распределено в очередях — ${data.unassignedTotal}, у меня новые — ${data.mineNew}`,
+            queueNote);
         set('done', data.doneToday, false, data.myDone, data.doneToday,
             'Завершено мной сегодня', 'Завершено сегодня по отделу');
     }
@@ -14940,6 +15056,8 @@
         }
 
         const roles = data.roles || {};
+        const unassignedTotal = data.unassignedTotal || 0;
+        const mineNew = data.mineNew || 0;
 
         // Сводку из трёх цифр ВНУТРИ списка не повторяем: они уже на кнопке
         // в шапке, прямо над раскрытым списком. Дублирование занимало треть
@@ -14960,6 +15078,9 @@
 
             html += '<div class="tp-pp-queue">';
             html += '<div class="tp-pp-queue-head"><span class="tp-pp-queue-name">Мои процессы</span></div>';
+            if (data.unhandled > 0) {
+                html += `<div class="tp-pp-hint">Не отработаны: у меня новые — ${mineNew}.</div>`;
+            }
 
             if (mine.length) {
                 html += '<div class="tp-pp-unassigned">';
@@ -14982,6 +15103,13 @@
                 html += '<div class="tp-pp-hint">Открытых процессов нет.</div>';
             }
             html += '</div>';
+
+            // Закрытые за сегодня — тот же набор ID, что и в шапке.
+            if (data.doneToday > 0) {
+                html += `<div class="tp-pp-closed">
+                    <div class="tp-pp-closed-head">Завершено мной сегодня: ${data.doneToday}</div>
+                </div>`;
+            }
 
             body.innerHTML = html;
             procBindCard(body);
@@ -15019,11 +15147,28 @@
              */
             const busy = [];
             const idle = [];
+            const unknownQueues = [];
             visible.forEach((q) => {
-                const openRows = q.rows.filter((r) => !/заверш|закрыт/i.test(r.status || ''));
-                if (openRows.length) busy.push({ q, rows: openRows });
+                if (!q.openKnown) {
+                    unknownQueues.push(q);
+                    return;
+                }
+                const openRows = q.rows || [];
+                // Пустая очередь — когда в ней НЕТ ОТКРЫТЫХ по «Записей: N»,
+                // а не когда открытые не попали в загруженную выборку.
+                if (openRows.length || q.openTotal > 0) busy.push({ q, rows: openRows });
                 else idle.push(q);
             });
+
+            // «Не отработаны» на кнопке — сумма двух разных вещей. Показываем
+            // разбивку здесь, иначе руководитель видит 7 в шапке и не понимает,
+            // сколько из них лежит в очередях, а сколько упало лично ему.
+            if (data.unhandled > 0) {
+                let note = '';
+                if (data.queuesUnknown) note = ' (очереди недоступны — цифра неполная)';
+                else if (data.queuesPartial) note = ' (загружена часть открытых — цифра может быть неполной)';
+                html += `<div class="tp-pp-hint">Не отработаны: не распределено в очередях — ${unassignedTotal}, у меня новые — ${mineNew}.${note}</div>`;
+            }
 
             // ---- открытые процессы
             busy.forEach(({ q, rows }) => {
@@ -15036,11 +15181,17 @@
                     <div class="tp-pp-queue-head">
                         <span class="tp-pp-queue-name">${esc(q.name)}</span>
                         <span class="tp-pp-queue-sum ${q.unassigned > 0 ? 'is-bad' : ''}">
-                            Не распределено: ${q.unassigned} из ${q.total}
+                            Не распределено: ${q.unassigned} из ${q.openTotal}
                         </span>
                     </div>`;
+                if (!q.openComplete) {
+                    html += `<div class="tp-pp-hint">Загружено ${q.rows.length} из ${q.openTotal} открытых — счётчики и список неполные.</div>`;
+                }
 
                 html += '<div class="tp-pp-unassigned">';
+                if (!ordered.length) {
+                    html += '<div class="tp-pp-hint">Открытые процессы есть, но список не загрузился.</div>';
+                }
                 ordered.slice(0, 30).forEach((r) => {
                     const free = !r.executor;
                     const isWork = /в работе/i.test(r.status || '');
@@ -15073,26 +15224,22 @@
                 html += '</div></div>';
             });
 
-            // ---- завершено сегодня: один список, фамилии не повторяются
-            const closedAll = new Map();
-            let closedTotal = 0;
-            visible.forEach((q) => {
-                closedTotal += q.closedRows.length;
-                (q.closedByExec || []).forEach((o) => {
-                    closedAll.set(o.name, (closedAll.get(o.name) || 0) + o.count);
-                });
-            });
-            if (closedTotal) {
+            // ---- завершено сегодня: ровно тот же набор, что и в шапке
+            const doneByExec = data.doneByExec || [];
+            if (data.doneToday > 0) {
                 html += `<div class="tp-pp-closed">
-                    <div class="tp-pp-closed-head">Завершено сегодня: ${closedTotal}</div>`;
-                Array.from(closedAll.entries())
-                    .sort((a, b) => b[1] - a[1])
-                    .forEach(([name, count]) => {
-                        html += `<div class="tp-pp-op">
-                            <span class="tp-pp-op-name">${esc(name)}</span>
-                            <span class="tp-pp-op-num">${count}</span>
-                        </div>`;
-                    });
+                    <div class="tp-pp-closed-head">Завершено сегодня: ${data.doneToday}</div>`;
+                if (data.doneExecSum > data.doneToday) {
+                    html += `<div class="tp-pp-hint">По исполнителям: ${data.doneExecSum} — соисполнители учитываются у каждого.</div>`;
+                }
+                html += '<div class="tp-pp-ops">';
+                doneByExec.forEach((o) => {
+                    html += `<div class="tp-pp-op">
+                        <span class="tp-pp-op-name">${esc(o.name)}</span>
+                        <span class="tp-pp-op-num">${o.count}</span>
+                    </div>`;
+                });
+                html += '</div>';
                 html += '</div>';
             }
 
@@ -15100,6 +15247,10 @@
             if (idle.length) {
                 const names = idle.map((q) => q.name).join(', ');
                 html += `<div class="tp-pp-hint">Открытых процессов нет: ${esc(names)}.</div>`;
+            }
+            if (unknownQueues.length) {
+                const names = unknownQueues.map((q) => q.name).join(', ');
+                html += `<div class="tp-pp-hint">Не удалось загрузить очереди: ${esc(names)}.</div>`;
             }
         }
 
