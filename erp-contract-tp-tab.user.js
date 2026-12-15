@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.103
+// @version      0.72.104
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.103';
+    const SELF_VERSION = '0.72.104';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -152,18 +152,15 @@
     const DEFAULT_COMMENT = 'Доверительный платёж';
 
     /*
-     * Отправка доступа на почту.
+     * Отправка данных для входа.
      *
-     * В ERP письмо — это сообщение процесса (/user/message.do), а не отдельная
-     * «почтовая» ручка. Отсюда устройство операции:
-     *   1) создаём процесс типа «1 Линия / Обращение абонента» на договоре;
-     *   2) в нём создаём сообщение нужного типа (typeId = адрес отправителя);
-     *   3) закрываем процесс статусом «Завершено».
+     * Отдельной «почтовой» ручки у скрипта больше нет: письмо и push-уведомление
+     * отправляет ERP сама — при закрытии обращения типа 28, по значению поля
+     * «Отправить данные для входа». Поэтому скрипт создаёт обращение, заполняет
+     * тему, договор, причину и вариант отправки, после чего сразу закрывает его.
      *
-     * Почему именно так, а не «просто отправить письмо»: сообщение в ERP без
-     * процесса не существует, а оставлять открытое обращение на каждый показ
-     * пароля — мусор в очередях поддержки. Поэтому обращение создаётся, письмо
-     * уходит и обращение тут же закрывается.
+     * Получателя, отправителя и текст письма оператор не задаёт: это параметры
+     * обращения в ERP, а не письма в нашем интерфейсе.
      */
 
     /** Обращение «Контактный центр / Обращение абонента АО и ТП» — ID типа в этой базе. */
@@ -213,27 +210,29 @@
     // подставляет его само, но пишем явно: обращение должно быть от абонента.
     const PROCESS_APPLICANT_SUBSCRIBER = '1';
 
-    /**
-     * Адреса, с которых ERP умеет отправлять письма (typeId сообщения).
+    /*
+     * Поле «Отправить данные для входа» в форме обращения.
      *
-     * Список — это типы сообщений, настроенные в биллинге; берём их из формы
-     * создания сообщения, а не хардкодим: у другой базы адреса будут свои.
-     * Здесь только значения по умолчанию и порядок для выпадающего списка.
+     * Подпись и варианты берём из формы процесса при каждом обращении:
+     * ID параметра и значения его опций в разных базах могут отличаться,
+     * поэтому здесь только то, что видит оператор. «– значение не установлено –»
+     * в этом списке нет намеренно: выбирать его нельзя, иначе ERP ничего не
+     * отправит. «Все» — обычный вариант и выбор по умолчанию, он не сохраняется
+     * между договорами.
      */
-    const MAIL_SENDERS = [
-        { id: '2', email: 'support@avanta-telecom.ru' },
-        { id: '1', email: 'it@avanta-telecom.ru' },
-        { id: '3', email: 'monitoring@avanta-telecom.ru' },
-        { id: '4', email: 'smr@avanta-telecom.ru' },
-        { id: '6', email: 'opora@avanta-telecom.ru' },
-    ];
-    /** Отправитель по умолчанию — поддержка. */
-    const MAIL_DEFAULT_SENDER = '2';
-    /** Куда отправлять, если в договоре не заполнен E-mail. */
-    const MAIL_FALLBACK_TO = '';
-    /** Ключи localStorage для запоминания выбора оператора. */
-    const MAIL_STORE_SENDER = 'erpTpMailSender';
-    const MAIL_STORE_TO = 'erpTpMailTo';
+    const SEND_CREDS_LABEL = 'Отправить данные для входа';
+    const SEND_CREDS_OPTIONS = ['PPPoE', 'ЛК', 'Смотрёшка', 'Все'];
+    const SEND_CREDS_DEFAULT = 'Все';
+    // Остальные поля обращения и нужные значения. ID параметров и значения
+    // опций берём из формы процесса при каждом обращении: привязка ниже —
+    // только по подписям, которые видит оператор.
+    const SEND_CREDS_THEME_FIELD = 'Тема обращения';
+    const SEND_CREDS_THEME_OPTION = 'Договор';
+    const SEND_CREDS_REASON_FIELD = 'Причина обращения';
+    const SEND_CREDS_REASON_OPTION = 'Предоставление логина / пароля';
+    const SEND_CREDS_CONTRACT_FIELD = 'Договор';
+    const SEND_CREDS_APPLICANT_FIELD = 'Заявитель';
+    const SEND_CREDS_APPLICANT_OPTION = 'Абонент';
 
     /**
      * Сумма строк состава тарифа, за которые биллинг НЕ начисляет.
@@ -769,7 +768,7 @@
             body,
         }).then((r) => r.text()).then((t) => {
             // POST меняет данные договора, но не справочники. Раньше здесь
-            // сбрасывался ВЕСЬ кэш: после каждой заметки, лимита или письма
+            // сбрасывался ВЕСЬ кэш: после каждой заметки или лимита
             // панель заново запрашивала дерево устройств (TTL 5 минут),
             // параметры (2 минуты) и «Стоимость» (1.5 минуты) — хотя они
             // не изменились. Сбрасываем только то, что POST мог затронуть.
@@ -927,7 +926,7 @@
         // Текстовый отказ ERP: «Переход со статуса 1 на статус 4 невозможен»,
         // «Действие запрещено», «не найдено». Раньше здесь ловились только
         // «нельзя/недопустим», и отказ с «невозможен» считался успехом —
-        // обращение после письма оставалось открытым, а оператор видел «Готово».
+        // обращение оставалось открытым, а оператор видел «Готово».
         const err = plain.match(/(Ошибка|Exception|не найден|нельзя|недопустим|невозможен|запрещено)[^.]{0,150}/i);
         return { ok: !err, message: err ? err[0] : plain.slice(0, 200) };
     };
@@ -1593,15 +1592,15 @@
             }
         },
 
-        /* ------------------------------------------- почта: процесс и сообщение */
+        /* ------------------------------------------ обращение: создание и поля */
 
         /**
          * Создание процесса «1 Линия / Обращение абонента» на договоре.
          *
          * ERP делает это формой /user/process/link.do с method=linkedProcessCreate:
          * привязка к объекту (contract:bill) и тип процесса. Возвращает
-         * { ok, id, message }: id нужен, чтобы создать в процессе сообщение
-         * и потом закрыть его.
+         * { ok, id, message }: id нужен, чтобы заполнить обращение и потом
+         * закрыть его.
          *
          * Ответ — JSON {"status":"ok","data":{"process":{"id":…}}}. Если ERP
          * вернула HTML или ошибку, id не будет — вызывающий покажет причину.
@@ -1810,48 +1809,192 @@
         },
 
         /**
-         * Отправка сообщения в процессе — это и есть отправка письма.
+         * Создать обращение «Договор → Предоставление логина / пароля» и
+         * отправить данные для входа. Письмо и push ERP отправляет сама
+         * при закрытии обращения; оператор выбирает только вариант.
          *
-         * Форма ERP (/user/message.do, method=processMessageCreateUpdate):
-         *   processId — процесс, к которому привязано сообщение;
-         *   typeId    — тип сообщения, он же адрес отправителя
-         *               (support@, it@, monitoring@…);
-         *   to        — получатель (может быть несколько через запятую);
-         *   subject   — тема; text — тело;
-         *   tagId     — «вложить историю» (0 — не вкладывать).
-         *
-         * Возвращает { ok, message }. Успех ERP отдаёт как {"status":"ok"}.
+         * Возвращает { ok, id, closed, message, field }. id — созданное
+         * обращение; field — подпись поля, на котором произошёл сбой.
          */
-        async sendProcessMessage(processId, opts) {
-            const pid = processId || '';
-            if (!pid) throw new Error('Нет ID процесса');
-            const o = opts || {};
+        async sendLoginData(cid, opts) {
+            const contractId = String(cid || '').trim();
+            const scope = String(opts && opts.scope || '').trim();
+            if (!contractId || /^UIID/i.test(contractId)) {
+                return { ok: false, id: '', closed: false, field: '', message: 'Некорректный ID договора' };
+            }
+            if (SEND_CREDS_OPTIONS.indexOf(scope) < 0) {
+                return { ok: false, id: '', closed: false, field: '', message: 'Недопустимый вариант отправки данных для входа' };
+            }
 
-            const body = new URLSearchParams({
-                method: 'processMessageCreateUpdate',
-                processId: String(pid),
-                id: '',
-                areaId: 'process-message-add',
-                checkEmptySubject: '1',
-                to: o.to || '',
-                toCc: o.toCc || '',
-                updateTags: '1',
-                tagId: String(o.tagId || '0'),
-                data: '',
-                subject: o.subject || '',
-                text: o.text || '',
-                addFileId: '',
-                typeId: String(o.typeId || MAIL_DEFAULT_SENDER),
-            });
+            let created;
+            try {
+                created = await this.createProcess(contractId, {
+                    typeId: PROCESS_TYPE_LINE1,
+                    description: 'Отправка данных для входа',
+                });
+            } catch (e) {
+                return { ok: false, id: '', closed: false, field: '', message: (e && e.message) || String(e) };
+            }
+            const id = created && created.ok && created.id ? String(created.id) : '';
+            if (!id) {
+                return {
+                    ok: false, id: '', closed: false, field: '',
+                    message: (created && created.message) || 'обращение не создано',
+                };
+            }
 
-            const res = await fetch('/user/message.do', {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body,
-            });
-            const text = await res.text();
-            return jsonVerdict(text);
+            let field = SEND_CREDS_THEME_FIELD;
+            try {
+                let doc = await loadProcessForm(id);
+                let data;
+                let target;
+                let saved;
+
+                data = await findProcessField(doc, SEND_CREDS_THEME_FIELD, { processId: id, paramId: PROCESS_PARAM_THEME });
+                if (String(data.paramId) !== String(PROCESS_PARAM_THEME)) throw new Error('параметр темы не совпал с ожидаемым');
+                target = findOption(data, SEND_CREDS_THEME_OPTION);
+                if (!target || processIsUnsetOption(target)) throw new Error('вариант «' + SEND_CREDS_THEME_OPTION + '» не найден');
+                if (!processFieldMatchesOption(data, target)) {
+                    saved = await this.setProcessParam(id, data.paramId, [processValueWithColon(target.value)]);
+                    if (!saved || !saved.ok) throw new Error('ERP не сохранила значение: ' + ((saved && saved.message) || 'нет ответа'));
+                    doc = await loadProcessForm(id);
+                    data = await findProcessField(doc, SEND_CREDS_THEME_FIELD, { processId: id, paramId: PROCESS_PARAM_THEME });
+                    target = findOption(data, SEND_CREDS_THEME_OPTION);
+                    if (!target || !processFieldMatchesOption(data, target)) throw new Error('значение «' + SEND_CREDS_THEME_OPTION + '» не подтвердилось после сохранения');
+                }
+
+                field = SEND_CREDS_CONTRACT_FIELD;
+                const contractNo = String(this.contractNumber(contractId) || '').trim() || contractId;
+                const contractValues = [contractNo, contractId];
+                data = await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, { processId: id });
+                if (data.kind !== 'list' && data.kind !== 'text') throw new Error('поле не поддерживает заполнение');
+                if (!processContractFieldContains(data, contractValues)) {
+                    if (data.kind === 'list') {
+                        target = findContractOption(data, contractValues);
+                        if (!target) throw new Error('договор ' + contractNo + ' не найден в списке поля');
+                        saved = await this.setProcessParam(id, data.paramId, [processValueWithColon(target.value)]);
+                    } else {
+                        saved = await this.setProcessParam(id, data.paramId, [contractNo]);
+                    }
+                    if (!saved || !saved.ok) throw new Error('ERP не сохранила значение: ' + ((saved && saved.message) || 'нет ответа'));
+                    doc = await loadProcessForm(id);
+                    data = await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, { processId: id });
+                    if (!processContractFieldContains(data, contractValues)) throw new Error('значение «' + contractNo + '» не подтвердилось после сохранения');
+                }
+
+                field = SEND_CREDS_REASON_FIELD;
+                data = await findProcessField(doc, SEND_CREDS_REASON_FIELD, { processId: id, paramId: PROCESS_PARAM_REASON });
+                if (String(data.paramId) !== String(PROCESS_PARAM_REASON)) throw new Error('параметр причины не совпал с ожидаемым');
+                target = findReasonOption(data);
+                if (!target) {
+                    // В некоторых темах уровень «Договор» — отдельный вариант
+                    // того же списка: сначала выбираем его, затем перечитываем.
+                    const level = findOption(data, SEND_CREDS_THEME_OPTION);
+                    if (level && !processIsUnsetOption(level) && !processFieldMatchesOption(data, level)) {
+                        saved = await this.setProcessParam(id, data.paramId, [processValueWithColon(level.value)]);
+                        if (!saved || !saved.ok) throw new Error('ERP не сохранила уровень причины: ' + ((saved && saved.message) || 'нет ответа'));
+                        doc = await loadProcessForm(id);
+                        data = await findProcessField(doc, SEND_CREDS_REASON_FIELD, { processId: id, paramId: PROCESS_PARAM_REASON });
+                        target = findReasonOption(data);
+                    }
+                }
+                if (!target) throw new Error('вариант «' + SEND_CREDS_REASON_OPTION + '» не найден');
+                if (!processFieldMatchesOption(data, target)) {
+                    saved = await this.setProcessParam(id, data.paramId, [processValueWithColon(target.value)]);
+                    if (!saved || !saved.ok) throw new Error('ERP не сохранила значение: ' + ((saved && saved.message) || 'нет ответа'));
+                    doc = await loadProcessForm(id);
+                    data = await findProcessField(doc, SEND_CREDS_REASON_FIELD, { processId: id, paramId: PROCESS_PARAM_REASON });
+                    target = findReasonOption(data);
+                    if (!target || !processFieldMatchesOption(data, target)) throw new Error('значение «' + SEND_CREDS_REASON_OPTION + '» не подтвердилось после сохранения');
+                }
+
+                field = SEND_CREDS_LABEL;
+                data = await findProcessField(doc, SEND_CREDS_LABEL, { processId: id });
+                target = findOption(data, scope);
+                if (!target || processIsUnsetOption(target)) throw new Error('вариант «' + scope + '» не найден');
+                if (!processFieldMatchesOption(data, target)) {
+                    const raw = String(target.value == null ? '' : target.value).trim();
+                    if (!raw) throw new Error('у варианта «' + scope + '» нет значения');
+                    const attempts = raw.indexOf(':') >= 0 ? [raw] : [raw, raw + ':'];
+                    let confirmed = false;
+                    let lastError = '';
+                    for (let i = 0; i < attempts.length; i++) {
+                        saved = await this.setProcessParam(id, data.paramId, [attempts[i]]);
+                        if (!saved || !saved.ok) {
+                            lastError = 'ERP не сохранила значение: ' + ((saved && saved.message) || 'нет ответа');
+                            continue;
+                        }
+                        doc = await loadProcessForm(id);
+                        data = await findProcessField(doc, SEND_CREDS_LABEL, { processId: id });
+                        target = findOption(data, scope);
+                        if (target && processFieldMatchesOption(data, target)) {
+                            confirmed = true;
+                            break;
+                        }
+                        lastError = 'значение «' + scope + '» не подтвердилось после сохранения';
+                    }
+                    if (!confirmed) throw new Error(lastError || 'значение не подтвердилось');
+                }
+
+                field = SEND_CREDS_APPLICANT_FIELD;
+                const applicantVisible = processHasParam(doc, PROCESS_PARAM_APPLICANT);
+                let applicantSet = false;
+                if (applicantVisible) {
+                    data = await findProcessField(doc, SEND_CREDS_APPLICANT_FIELD, { processId: id, paramId: PROCESS_PARAM_APPLICANT });
+                    if (String(data.paramId) !== String(PROCESS_PARAM_APPLICANT)) throw new Error('параметр заявителя не совпал с ожидаемым');
+                    applicantSet = processValueId(data.currentValue) === String(PROCESS_APPLICANT_SUBSCRIBER);
+                }
+                if (!applicantSet) {
+                    saved = await this.setProcessParam(id, PROCESS_PARAM_APPLICANT, [String(PROCESS_APPLICANT_SUBSCRIBER)]);
+                    if (!saved || !saved.ok) throw new Error('ERP не сохранила значение: ' + ((saved && saved.message) || 'нет ответа'));
+                }
+                field = '';
+                doc = await loadProcessForm(id);
+
+                // Итоговая проверка только по свежей форме: пустое тело
+                // parameterUpdate — норма, поэтому сохранение ещё не подтверждение.
+                field = SEND_CREDS_THEME_FIELD;
+                data = await findProcessField(doc, SEND_CREDS_THEME_FIELD, { processId: id, paramId: PROCESS_PARAM_THEME });
+                target = findOption(data, SEND_CREDS_THEME_OPTION);
+                if (!target || !processFieldMatchesOption(data, target)) throw new Error('тема «' + SEND_CREDS_THEME_OPTION + '» не сохранилась');
+
+                field = SEND_CREDS_CONTRACT_FIELD;
+                data = await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, { processId: id });
+                if (!processContractFieldContains(data, contractValues)) throw new Error('договор ' + contractNo + ' не сохранился');
+
+                field = SEND_CREDS_REASON_FIELD;
+                data = await findProcessField(doc, SEND_CREDS_REASON_FIELD, { processId: id, paramId: PROCESS_PARAM_REASON });
+                target = findReasonOption(data);
+                if (!target || !processFieldMatchesOption(data, target)) throw new Error('причина «' + SEND_CREDS_REASON_OPTION + '» не сохранилась');
+
+                field = SEND_CREDS_LABEL;
+                data = await findProcessField(doc, SEND_CREDS_LABEL, { processId: id });
+                target = findOption(data, scope);
+                if (!target || !processFieldMatchesOption(data, target)) throw new Error('вариант «' + scope + '» не сохранился');
+
+                if (applicantVisible || processHasParam(doc, PROCESS_PARAM_APPLICANT)) {
+                    field = SEND_CREDS_APPLICANT_FIELD;
+                    data = await findProcessField(doc, SEND_CREDS_APPLICANT_FIELD, { processId: id, paramId: PROCESS_PARAM_APPLICANT });
+                    if (processValueId(data.currentValue) !== String(PROCESS_APPLICANT_SUBSCRIBER)) {
+                        throw new Error('заявитель «' + SEND_CREDS_APPLICANT_OPTION + '» не сохранился');
+                    }
+                }
+
+                field = '';
+                const closed = await this.closeProcess(id, 'Данные для входа отправлены абоненту');
+                if (!closed || !closed.ok) {
+                    return {
+                        ok: false, id, closed: false, field: '',
+                        message: (closed && closed.message) || 'обращение не закрылось',
+                    };
+                }
+                return { ok: true, id, closed: true, field: '', message: '', requestId: id, text: scope };
+            } catch (e) {
+                return {
+                    ok: false, id, closed: false, field,
+                    message: (e && e.message) || String(e),
+                };
+            }
         },
 
         /**
@@ -3517,8 +3660,8 @@
             // Регулярка привязана к ЯЧЕЙКЕ, а не к «первому тексту после
             // подписи». Раньше она ловила любую подпись в пределах 120
             // символов, и при ПУСТОМ пароле захватывала следующую ячейку —
-            // возвращала «Лимит:» вместо пустой строки, и этот мусор уходил
-            // в письмо абоненту как «пароль личного кабинета».
+            // возвращала «Лимит:» вместо пустой строки, и этот мусор
+            // показывался как «пароль личного кабинета».
             const statsMatch = html.match(
                 /Пароль доступа к статистике:?\s*<\/b>\s*<\/td>\s*<td[^>]*>([\s\S]*?)<\/td>/i
             );
@@ -3748,6 +3891,395 @@
 
         /** Фактически начислено по месяцам (последние месяцы). */
     };
+
+    /** Подпись поля или опции для сравнения: без хвостовых «:» и «*». */
+    function processLabelKey(text) {
+        return tpUserKey(text).replace(/[\s:*]+$/g, '');
+    }
+
+    /** Вариант списка без разделителей уровней: «Договор → Причина» = «договор причина». */
+    function processOptionKey(text) {
+        return processLabelKey(text)
+            .replace(/[—–→>\-]+/g, ' ')
+            .replace(/[\/:]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function processPlainText(html) {
+        return String(html == null ? '' : html)
+            .replace(/<[^>]*>/g, ' ')
+            .replace(/&nbsp;|&#160;/gi, ' ')
+            .replace(/&amp;/gi, '&')
+            .replace(/&lt;/gi, '<')
+            .replace(/&gt;/gi, '>')
+            .replace(/&quot;/gi, '"')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function processValueId(value) {
+        return String(value == null ? '' : value).split(':')[0].trim();
+    }
+
+    function processValueWithColon(value) {
+        const raw = String(value == null ? '' : value).trim();
+        return raw.slice(-1) === ':' ? raw : raw + ':';
+    }
+
+    function processIsUnsetOption(opt) {
+        if (!opt) return true;
+        const value = String(opt.value == null ? '' : opt.value).trim();
+        return !value || processValueId(value) === '0' || processOptionKey(opt.text) === 'значение не установлено';
+    }
+
+    function processContractKey(value) {
+        return String(value == null ? '' : value).toLowerCase()
+            .replace(/\u00a0/g, ' ')
+            .replace(/\s+/g, '')
+            .replace(/[№"«»'`\-]/g, '')
+            .replace(/ё/g, 'е');
+    }
+
+    function processContractTokens(value) {
+        return tpUserKey(value).replace(/[^a-zа-я0-9]+/g, ' ').trim().split(/\s+/).filter((s) => !!s);
+    }
+
+    function processContractOptionMatches(opt, candidates) {
+        if (!opt || processIsUnsetOption(opt)) return false;
+        const textKey = processContractKey(opt.text);
+        const valueKey = processContractKey(processValueId(opt.value));
+        const valueRaw = String(opt.value == null ? '' : opt.value).trim();
+        const textTokens = processContractTokens(opt.text);
+        for (let i = 0; i < candidates.length; i++) {
+            const raw = String(candidates[i] == null ? '' : candidates[i]).trim();
+            if (!raw) continue;
+            const key = processContractKey(raw);
+            if (!key) continue;
+            if (textKey === key || valueKey === key) return true;
+            if (valueRaw === raw) return true;
+            const tokens = processContractTokens(raw);
+            if (tokens.length === 1 && textTokens.indexOf(tokens[0]) >= 0) return true;
+        }
+        return false;
+    }
+
+    function processContractTextMatches(value, candidates) {
+        const raw = String(value == null ? '' : value).trim();
+        if (!raw) return false;
+        const key = processContractKey(raw);
+        const id = processValueId(raw);
+        const tokens = processContractTokens(raw);
+        for (let i = 0; i < candidates.length; i++) {
+            const other = String(candidates[i] == null ? '' : candidates[i]).trim();
+            if (!other) continue;
+            const otherKey = processContractKey(other);
+            if ((key && key === otherKey) || (id && processContractKey(id) === otherKey)) return true;
+            if (raw === other) return true;
+            const otherTokens = processContractTokens(other);
+            if (otherTokens.length === 1 && tokens.indexOf(otherTokens[0]) >= 0) return true;
+        }
+        return false;
+    }
+
+    function processContractFieldContains(field, candidates) {
+        if (!field) return false;
+        if (field.kind === 'list') {
+            const selected = processFieldSelectedOption(field);
+            if (!selected) return false;
+            return processContractOptionMatches(selected, candidates);
+        }
+        if (field.kind === 'text') return processContractTextMatches(field.currentValue, candidates);
+        return false;
+    }
+
+    function processFieldSelectedOption(field) {
+        if (!field || field.kind !== 'list') return null;
+        const options = field.options || [];
+        const selected = options.filter((o) => o.selected);
+        if (selected.length > 1) throw new Error('в поле выбрано несколько вариантов');
+        if (selected.length === 1) return selected[0];
+        const valueId = processValueId(field.currentValue);
+        if (!valueId) return null;
+        const hits = options.filter((o) => String(o.value) === valueId);
+        return hits.length === 1 ? hits[0] : null;
+    }
+
+    function processFieldMatchesOption(field, option) {
+        if (!field || !option || field.kind !== 'list') return false;
+        const selected = processFieldSelectedOption(field);
+        if (!selected) return false;
+        return String(selected.value) === String(option.value);
+    }
+
+    function findOption(field, label) {
+        const key = processLabelKey(label);
+        const options = (field && field.options) || [];
+        const hits = options.filter((o) => processLabelKey(o.text) === key);
+        if (!hits.length) return null;
+        if (hits.length > 1) throw new Error('вариант «' + label + '» найден несколько раз');
+        return hits[0];
+    }
+
+    function findReasonOption(field) {
+        const target = processOptionKey(SEND_CREDS_REASON_OPTION);
+        const options = (field && field.options) || [];
+        const hits = options.filter((o) => !processIsUnsetOption(o) && processOptionKey(o.text).indexOf(target) >= 0);
+        if (!hits.length) return null;
+        if (hits.length === 1) return hits[0];
+        const exact = hits.filter((o) => processOptionKey(o.text) === target);
+        if (exact.length === 1) return exact[0];
+        const withLevel = hits.filter((o) => {
+            return processOptionKey(o.text) === processOptionKey(SEND_CREDS_THEME_OPTION + ' ' + SEND_CREDS_REASON_OPTION);
+        });
+        if (withLevel.length === 1) return withLevel[0];
+        throw new Error('вариант «' + SEND_CREDS_REASON_OPTION + '» найден несколько раз');
+    }
+
+    function findContractOption(field, candidates) {
+        const options = (field && field.options) || [];
+        const hits = options.filter((o) => processContractOptionMatches(o, candidates));
+        if (!hits.length) return null;
+        const seen = {};
+        const unique = [];
+        hits.forEach((o) => {
+            const v = String(o.value);
+            if (!Object.prototype.hasOwnProperty.call(seen, v)) {
+                seen[v] = true;
+                unique.push(o);
+            }
+        });
+        if (unique.length > 1) throw new Error('в поле несколько вариантов с договором');
+        return unique[0];
+    }
+
+    /**
+     * Варианты параметра и его текущее значение. В ERP список — не <select>,
+     * а ul.drop/li[value]; <select> поддержан как резерв. Текстовые поля
+     * (например, «Адрес») состоят из нескольких input, поэтому требуем
+     * ровно одно подходящее поле, а не выбираем первое попавшееся.
+     */
+    function processReadOptions(root) {
+        if (!root) return { kind: 'none', options: [], currentValue: '' };
+        const lists = Array.from(root.querySelectorAll('ul.drop')).filter((ul) => {
+            return Array.from(ul.querySelectorAll('li[value]')).length > 0;
+        });
+        if (lists.length > 1) throw new Error('в параметре несколько списков');
+        if (lists.length === 1) {
+            const options = Array.from(lists[0].querySelectorAll('li[value]')).map((li) => ({
+                value: String(li.getAttribute('value') || '').trim(),
+                text: processPlainText(li.textContent),
+                selected: !!li.getAttribute('selected') && String(li.getAttribute('selected')) !== '0',
+            }));
+            return { kind: 'list', options, currentValue: '' };
+        }
+        const selects = Array.from(root.querySelectorAll('select')).filter((sel) => {
+            return Array.from(sel.querySelectorAll('option')).length > 0;
+        });
+        if (selects.length > 1) throw new Error('в параметре несколько списков');
+        if (selects.length === 1) {
+            const options = Array.from(selects[0].querySelectorAll('option')).map((opt) => ({
+                value: String(opt.getAttribute('value') || opt.value || '').trim(),
+                text: processPlainText(opt.textContent),
+                selected: !!opt.selected,
+            }));
+            return { kind: 'list', options, currentValue: '' };
+        }
+        const excludedNames = {
+            comment: true, position: true, streetid: true, houseid: true,
+            street: true, house: true, flat: true, room: true, pod: true, floor: true,
+        };
+        const textInputs = Array.from(root.querySelectorAll('input')).filter((el) => {
+            const type = String(el.getAttribute('type') || 'text').toLowerCase();
+            if (type !== 'text' && type !== 'number') return false;
+            if (el.disabled || el.readOnly || el.hidden) return false;
+            if (/display\s*:\s*none/.test(String(el.getAttribute('style') || '').toLowerCase())) return false;
+            const name = String(el.getAttribute('name') || '').trim().toLowerCase();
+            if (name && excludedNames[name]) return false;
+            return true;
+        });
+        if (textInputs.length > 1) throw new Error('в параметре несколько текстовых полей');
+        if (textInputs.length === 1) {
+            return { kind: 'text', options: [], currentValue: String(textInputs[0].value || '').trim() };
+        }
+        return { kind: 'none', options: [], currentValue: '' };
+    }
+
+    function processFieldCurrentValue(root, options, parsedValue) {
+        const list = options || [];
+        const chosen = list.filter((o) => o.selected);
+        if (chosen.length > 1) throw new Error('в поле выбрано несколько вариантов');
+        if (chosen.length === 1) return String(chosen[0].value || '');
+        if (parsedValue) return String(parsedValue);
+        if (!root) return '';
+        const named = root.querySelector('input[name="value"]');
+        if (named) {
+            const v = String(named.getAttribute('value') || named.value || '').trim();
+            if (v) return v;
+        }
+        const hidden = Array.from(root.querySelectorAll('input[type="hidden"]')).filter((el) => {
+            return !String(el.getAttribute('name') || '').trim();
+        });
+        for (let i = 0; i < hidden.length; i++) {
+            const v = String(hidden[i].getAttribute('value') || hidden[i].value || '').trim();
+            if (v) return v;
+        }
+        return '';
+    }
+
+    /**
+     * Свежая форма обращения. Уникальный параметр в URL отключает кэш и
+     * склейку запросов, иначе после сохранения можно прочитать старую форму.
+     */
+    async function loadProcessForm(id) {
+        const pid = String(id || '').trim();
+        if (!pid) throw new Error('нет ID обращения');
+        const url = '/user/process.do?id=' + encodeURIComponent(pid) + '&_=' + Date.now();
+        const html = await fetchText(url);
+        if (!/<form\b/i.test(String(html))) throw new Error('ERP не вернула форму обращения #' + pid);
+        return parseHtml(html);
+    }
+
+    function processRowParamId(row) {
+        const forms = Array.from(row.querySelectorAll('form')).filter((form) => {
+            return form.closest('tr') === row;
+        });
+        const withParam = [];
+        forms.forEach((form) => {
+            const inp = form.querySelector('input[name="paramId"]');
+            if (inp) {
+                withParam.push({
+                    form,
+                    paramId: String(inp.getAttribute('value') || inp.value || '').trim(),
+                });
+            }
+        });
+        if (withParam.length > 1) throw new Error('в строке поля несколько параметров');
+        if (withParam.length === 1) {
+            const t = withParam[0].form.querySelector('input[name="tableId"]');
+            return {
+                form: withParam[0].form,
+                paramId: withParam[0].paramId,
+                tableId: t ? String(t.getAttribute('value') || t.value || '').trim() : '',
+            };
+        }
+        const cells = Array.from(row.children).filter((el) => el.tagName === 'TD' || el.tagName === 'TH');
+        const first = cells[0];
+        const title = first ? String(first.getAttribute('title') || '') : '';
+        const m = title.match(/(?:^|[^A-Za-z])ID\s*:\s*(\d+)/i);
+        return { form: null, paramId: m ? m[1] : '', tableId: '' };
+    }
+
+    function processFindRows(doc, label, paramId) {
+        if (!doc) return [];
+        const labelKey = paramId ? '' : processLabelKey(label);
+        const rows = Array.from(doc.querySelectorAll('tr'));
+        const found = [];
+        rows.forEach((row) => {
+            const cells = Array.from(row.children).filter((el) => el.tagName === 'TD' || el.tagName === 'TH');
+            const first = cells[0];
+            if (!first) return;
+            const info = processRowParamId(row);
+            if (!info.paramId) return;
+            if (paramId) {
+                if (String(info.paramId) !== String(paramId)) return;
+            } else if (processLabelKey(first.textContent) !== labelKey) {
+                return;
+            }
+            found.push({
+                row, first, form: info.form, paramId: info.paramId, tableId: info.tableId,
+            });
+        });
+        return found;
+    }
+
+    function processHasParam(doc, paramId) {
+        const pid = String(paramId || '').trim();
+        if (!doc || !pid) return false;
+        const rows = Array.from(doc.querySelectorAll('tr'));
+        for (let i = 0; i < rows.length; i++) {
+            const info = processRowParamId(rows[i]);
+            if (info.paramId && String(info.paramId) === pid) return true;
+        }
+        return false;
+    }
+
+    function processCommonTableId(doc) {
+        const el = doc && doc.querySelector('input[name="tableId"]');
+        return el ? String(el.getAttribute('value') || el.value || '').trim() : '';
+    }
+
+    async function fetchProcessParam(processId, paramId, tableId) {
+        const parts = [
+            'objectType=process',
+            'id=' + encodeURIComponent(String(processId)),
+            'method=parameterGet',
+            'paramId=' + encodeURIComponent(String(paramId)),
+        ];
+        if (tableId) parts.push('tableId=' + encodeURIComponent(String(tableId)));
+        let res;
+        let text;
+        try {
+            res = await fetch('/user/parameter.do', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+                body: parts.join('&'),
+            });
+            text = await res.text();
+        } catch (e) {
+            throw new Error('не удалось загрузить параметр: ' + (e && e.message || String(e)));
+        }
+        if (/name="j_password"/.test(text)) {
+            throw new Error('Сессия ERP истекла — обновите страницу и войдите заново');
+        }
+        if (!res.ok) {
+            const plain = processPlainText(text);
+            throw new Error(plain.slice(0, 200) || ('ERP вернула HTTP ' + res.status));
+        }
+        return text;
+    }
+
+    /**
+     * Поле обращения по подписи строки. Возвращает описание с реальным
+     * paramId; без явной привязки поля к параметру — ошибка. Если поле —
+     * список, отдельно загружает его варианты.
+     */
+    async function findProcessField(doc, label, opts) {
+        const o = opts || {};
+        const processId = String(o.processId || '').trim();
+        const knownParamId = String(o.paramId || '').trim();
+        if (!doc) throw new Error('форма обращения не загружена');
+        let rows = processFindRows(doc, label, knownParamId);
+        if (knownParamId && !rows.length) rows = processFindRows(doc, label, '');
+        if (rows.length > 1) throw new Error('поле «' + label + '» найдено несколько раз');
+        const found = rows[0] || null;
+        if (knownParamId && found && found.paramId && found.paramId !== knownParamId) {
+            throw new Error('поле «' + label + '» привязано к другому параметру');
+        }
+        const paramId = knownParamId || (found ? found.paramId : '');
+        if (!paramId) throw new Error('не удалось определить параметр поля «' + label + '»');
+        if (!processId) throw new Error('не указан ID обращения');
+        const tableId = (found && found.tableId) || processCommonTableId(doc);
+        const html = await fetchProcessParam(processId, paramId, tableId);
+        const paramDoc = parseHtml(html);
+        const root = paramDoc.querySelector('form') || paramDoc;
+        const parsed = processReadOptions(root);
+        if (parsed.kind === 'none') throw new Error('поле «' + label + '» не поддерживает заполнение');
+        const currentValue = parsed.kind === 'list'
+            ? processFieldCurrentValue(root, parsed.options, '')
+            : parsed.currentValue;
+        return {
+            label,
+            paramId,
+            tableId,
+            kind: parsed.kind,
+            options: parsed.options,
+            currentValue,
+            root,
+            row: found ? found.row : null,
+        };
+    }
 
     /**
      * Кэш «тяжёлых» чтений на время одной отрисовки панели.
@@ -4640,9 +5172,9 @@
 
         /* ---- общие стили контролов
            В ERP поля и селекты приходят с нативным видом. Раньше стилизован
-           был только .tp-whiteip-form select, а textarea письма и селекты
-           «Отправитель»/«Что отправить» оставались системными — посреди
-           оформленной карточки они читались как чужая вставка. */
+           был только .tp-whiteip-form select, а селекты блоков оставались
+           системными — посреди оформленной карточки они читались как чужая
+           вставка. */
         .tp-wrap input[type="text"],
         .tp-wrap input[type="password"],
         .tp-wrap input[type="number"],
@@ -4667,44 +5199,17 @@
             opacity: .6; cursor: default;
         }
 
-        /* ---- отправка доступа на почту */
+        /* ---- отправка данных для входа
+           Письмо и push отправляет ERP после закрытия обращения; здесь
+           оператор выбирает вариант и запускает создание обращения. */
         .tp-mail-form { display: flex; flex-direction: column; gap: 10px; }
-        .tp-mail-to {
-            font-family: var(--tp-font-mono);
-            font-size: 13px;
-        }
-        .tp-mail-to[data-empty] { border-color: var(--tp-bad); }
-        /* Предпросмотр письма: оператор видит, что уйдёт абоненту, до отправки.
-           Моноширинный шрифт и переносы — потому что это готовый текст письма,
-           и перенос строки в нём значим. */
-        .tp-mail-preview {
-            border: 1px solid var(--tp-border); border-radius: var(--tp-radius-md);
-            padding: 8px 10px; background: var(--tp-fill-1);
-        }
-        .tp-mail-preview-title {
-            font-size: 10px; font-weight: 700; letter-spacing: .06em;
-            text-transform: uppercase; color: var(--tp-fg3); margin-bottom: 4px;
-        }
-        .tp-mail-preview-subject {
-            font-size: 12.5px; font-weight: 600; margin-bottom: 6px;
-        }
-        .tp-mail-preview-text {
-            margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-            font-size: 11.5px; line-height: 1.5; color: var(--tp-fg2);
-            white-space: pre-wrap; word-break: break-word;
-            max-height: 170px; overflow-y: auto;
-        }
+        .tp-mail-scope { width: 100%; }
         .tp-mail-hint { font-size: 11px; line-height: 1.4; color: var(--tp-fg3); }
-        .tp-mail-hint.is-bad { color: var(--tp-red); }
         .tp-mail .tp-msg:empty { display: none; }
-        /* Произвольный текст: моноширинный не нужен — это обычное письмо,
-           но переносы строк значимы, поэтому textarea, а не input. */
-        .tp-mail-custom-wrap textarea {
-            font: inherit; font-size: 13px; line-height: 1.45;
-            resize: vertical; min-height: 96px;
-        }
-        .tp-mail-custom-wrap[hidden] { display: none; }
-        .tp-mail-preview[hidden] { display: none; }
+        .tp-mail-link { font-size: 12px; }
+        .tp-mail-link:empty { display: none; }
+        .tp-mail-link a { color: var(--tp-blue); text-decoration: none; }
+        .tp-mail-link a:hover { text-decoration: underline; }
 
         /* ---- примечания */
         .tp-memo-actions { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
@@ -6458,22 +6963,19 @@
         </div>`;
 
         /*
-         * «Отправить на почту» — выдача доступов абоненту письмом.
+         * «Отправить на почту» — отправка данных для входа абоненту через
+         * обращение ERP.
          *
          * Стоит сразу под «Оборудованием»: это тоже действие с абонентом,
-         * а не справочные данные. Данные для письма (логин и пароль PPPoE,
-         * пароль статистики, адрес получателя) подставляются сами — оператору
-         * остаётся выбрать, что отправлять, и нажать кнопку.
-         *
-         * Устройство ERP: письмо — это сообщение процесса. Поэтому за кулисами
-         * создаётся обращение «1 Линия», в нём сообщение, и обращение сразу
-         * закрывается (см. ERP.createProcess / sendProcessMessage / closeProcess).
+         * а не справочные данные. Оператор выбирает только вариант
+         * «Отправить данные для входа», письмо и push ERP отправляет сама
+         * при закрытии обращения (см. ERP.sendLoginData / closeProcess).
          */
         const mailCard = `<div class="tp-card tp-mail tp-lazy" data-lazy="mail">
             <div class="tp-card-title">
                 <span class="tp-dot"></span>Отправить на почту
             </div>
-            <div class="tp-lazy-body">${skeleton(3)}</div>
+            <div class="tp-lazy-body">${skeleton(2)}</div>
         </div>`;
 
         /*
@@ -8675,185 +9177,40 @@
     /* ------------------------------------------------ отправка доступа на почту */
 
     /**
-     * Сохранение/чтение настроек почты (отправитель и получатель).
-     *
-     * Оператор отправляет письма весь день, и каждый раз выбирать адрес заново —
-     * лишние клики. Запоминаем последний выбор в localStorage: он общий для всех
-     * договоров, потому что «с какой почты я пишу» — свойство оператора,
-     * а не абонента.
-     */
-    const mailStore = {
-        get(key, def) {
-            try { return window.localStorage.getItem(key) || def; } catch (e) { return def; }
-        },
-        set(key, value) {
-            try { window.localStorage.setItem(key, String(value)); } catch (e) { /* приватный режим */ }
-        },
-    };
-
-    /** Адрес из карточки договора (поле E-mail), без угловых скобок. */
-    function contractEmail(panel) {
-        const el = panel && panel.querySelector('.tp-client-group');
-        // Поле E-mail рисуется ссылкой mailto: в группе «Контакты»
-        const link = panel && panel.querySelector('a[href^="mailto:"]');
-        if (link) return String(link.getAttribute('href') || '').replace(/^mailto:/i, '').trim();
-        // Запасной путь: значение из params() могло остаться текстом
-        const m = el ? (el.innerText.match(/[\w.+-]+@[\w.-]+\.\w+/) || [])[0] : '';
-        return m || '';
-    }
-
-    /** Данные для письма: логины и пароли, которые скрипт уже знает. */
-    function mailPayload(panel) {
-        const st = panel._tpWhiteIp || {};
-        const creds = st.creds || {};
-        const login = creds.login || '';
-        const pwdPppoe = creds.password || '';
-        // Пароль статистики ищем по ПРОИСХОЖДЕНИЮ строки, а не по позиции
-        // в DOM. Раньше брался первый .tp-pwd-val в панели: при пустом пароле
-        // статистики строки не было вовсе, и в письмо под подписью «личный
-        // кабинет» уходил пароль PPPoE.
-        const stat = panel.querySelector('.tp-pwd-row[data-kind="stat"] .tp-pwd-val[data-pwd]');
-        const pwdStat = stat ? (stat.dataset.pwd || '') : '';
-        return { login, pwdPppoe, pwdStat };
-    }
-
-    /**
-     * Собирает письмо под выбранный набор доступов.
-     *
-     * Только сами доступы, без подписей и пояснений: абоненту нужно скопировать
-     * логин и пароль, а «Договор: …» и фраза про сотрудника поддержки только
-     * удлиняли письмо. Номер договора и так есть в теме письма.
-     *
-     * kind = 'custom' — произвольный текст оператора: в этом режиме тело письма
-     * берётся из поля ввода как есть, ничего не подставляется.
-     */
-    function buildMailBody(kind, data, customText) {
-        if (kind === 'custom') return String(customText == null ? '' : customText);
-
-        const d = data || {};
-        const login = d.login || '—';
-
-        const pppoe = [
-            'Доступ в интернет (PPPoE):',
-            'Логин: ' + login,
-            'Пароль: ' + (d.pwdPppoe || '—'),
-        ];
-        const cabinet = [
-            'Доступ к личному кабинету:',
-            'Логин: ' + login,
-            'Пароль: ' + (d.pwdStat || '—'),
-        ];
-
-        if (kind === 'pppoe') return pppoe.join('\n');
-        if (kind === 'stats') return cabinet.join('\n');
-        // both — оба блока в одном письме, разделённые пустой строкой
-        return pppoe.join('\n') + '\n\n' + cabinet.join('\n');
-    }
-
-    /** Тема письма — одна для всех наборов, чтобы абонент узнавал его в ящике. */
-    function buildMailSubject(contractNo) {
-        return 'Доступы к интернету — договор ' + (contractNo || '');
-    }
-
-    /**
      * Блок «Отправить на почту».
      *
-     * Состав: получатель (подставляется из договора, можно поправить),
-     * отправитель (адреса ERP), что отправляем (PPPoE / статистика / оба),
-     * кнопка и результат. Текст письма оператор не правит: он всегда один
-     * и тот же по смыслу, а лишнее поле только замедляет работу.
+     * Оператор выбирает только вариант «Отправить данные для входа»; письмо
+     * и push абоненту ERP отправляет сама при закрытии обращения
+     * (см. ERP.sendLoginData).
      */
     function renderMail(panel, state) {
-        const s = state || {};
-        const to = s.to || '';
-        const sender = s.sender || MAIL_DEFAULT_SENDER;
-        const kind = s.kind || 'pppoe';
-        const customText = s.customText || '';
-        const d = s.data || {};
-        const noTo = !to;
-        const isCustom = kind === 'custom';
-        // Пароль нужен только для готовых наборов: в произвольном письме
-        // оператор сам решает, что писать, и требовать пароль нельзя.
-        const noPwd = !isCustom && ((kind === 'pppoe' || kind === 'both') ? !d.pwdPppoe : !d.pwdStat);
-        const noBody = isCustom && !customText.trim();
-
-        const senderOpts = MAIL_SENDERS.map((m) =>
-            `<option value="${esc(m.id)}"${String(m.id) === String(sender) ? ' selected' : ''}>${esc(m.email)}</option>`
+        const opts = SEND_CREDS_OPTIONS.map((v) =>
+            `<option value="${esc(v)}"${v === SEND_CREDS_DEFAULT ? ' selected' : ''}>${esc(v)}</option>`
         ).join('');
-
         return `<div class="tp-mail-form">
             <label class="tp-field">
-                <span>Получатель</span>
-                <input type="text" class="tp-mail-to" value="${esc(to)}"
-                       placeholder="почта абонента"${noTo ? ' data-empty="1"' : ''}>
+                <span>${esc(SEND_CREDS_LABEL)}</span>
+                <select class="tp-mail-scope">${opts}</select>
             </label>
-            <label class="tp-field">
-                <span>Отправитель</span>
-                <select class="tp-mail-from">${senderOpts}</select>
-            </label>
-            <label class="tp-field">
-                <span>Что отправить</span>
-                <select class="tp-mail-kind">
-                    <option value="pppoe"${kind === 'pppoe' ? ' selected' : ''}>Логин и пароль PPPoE</option>
-                    <option value="stats"${kind === 'stats' ? ' selected' : ''}>Логин и пароль личного кабинета</option>
-                    <option value="both"${kind === 'both' ? ' selected' : ''}>Оба доступа</option>
-                    <option value="custom"${isCustom ? ' selected' : ''}>Произвольный текст</option>
-                </select>
-            </label>
-            <label class="tp-field tp-mail-custom-wrap"${isCustom ? '' : ' hidden'}>
-                <span>Текст письма</span>
-                <textarea class="tp-mail-custom" rows="5"
-                          placeholder="Впишите, что нужно отправить абоненту">${esc(customText)}</textarea>
-            </label>
-            <div class="tp-mail-preview"${isCustom ? ' hidden' : ''}>
-                <div class="tp-mail-preview-title">Письмо</div>
-                <div class="tp-mail-preview-subject">${esc(buildMailSubject(s.contractNo))}</div>
-                <pre class="tp-mail-preview-text">${esc(buildMailBody(kind, d, customText))}</pre>
-            </div>
-            <button type="button" class="tp-btn tp-mail-send"${(noTo || noPwd || noBody) ? ' disabled' : ''}>Отправить</button>
-            ${/*
-              Все три подсказки — отдельные узлы, которые пересчитывает
-              refreshPreview. Раньше две из них были статичными строками:
-              выбрав PPPoE, оператор видел «Нет пароля для выбранного доступа»
-              и после переключения на «личный кабинет», где пароль есть, —
-              текст не пропадал, хотя кнопка уже становилась активной.
-              Подсказка про E-mail страдала тем же: её показывали только
-              при отрисовке, и после ввода адреса она оставалась на экране.
-            */ ''}
-            <span class="tp-mail-hint is-bad tp-mail-hint-to"${noTo ? '' : ' hidden'}>В договоре не заполнен E-mail — впишите адрес вручную.</span>
-            <span class="tp-mail-hint is-bad tp-mail-hint-pwd"${(!noTo && noPwd) ? '' : ' hidden'}>Нет пароля для выбранного доступа — отправка невозможна.</span>
-            <span class="tp-mail-hint is-bad tp-mail-hint-body"${(!noTo && noBody) ? '' : ' hidden'}>Впишите текст письма.</span>
+            <div class="tp-mail-hint">Отправку письма и push выполняет ERP после закрытия обращения</div>
+            <button type="button" class="tp-btn tp-mail-send">Отправить</button>
             <span class="tp-msg tp-mail-msg"></span>
+            <span class="tp-mail-link"></span>
         </div>`;
     }
 
-    /** Загрузка данных для блока почты. */
-    async function loadMail(panel, cid) {
+    /** Загрузка блока «Отправить на почту». */
+    function loadMail(panel, cid) {
         const generation = genOf(panel);
         const id = cid || panel.dataset.contractId;
-        if (!id) return null;
-
-        // Логин и пароли уже добыты блоком «Белый IP»; если он ещё не успел —
-        // ждём его состояние, чтобы не дублировать запросы к contractCards.
-        let st = panel._tpWhiteIp;
-        if (!st) {
-            st = await erpOnce(panel, 'whiteIpState', () => loadWhiteIp(panel, id)).catch(() => null);
+        if (!id) {
+            fillLazy(panel, 'mail', '<div class="tp-err">Не удалось определить договор</div>');
+            return null;
         }
-
         if (genOf(panel) !== generation) return null;
         if (!document.contains(panel)) return null;
 
-        const data = mailPayload(panel);
-        const savedTo = mailStore.get(MAIL_STORE_TO, '');
-        const contractTo = contractEmail(panel);
-        const state = {
-            // Получатель: приоритет у договора — он точнее запомненного вручную
-            to: contractTo || savedTo || MAIL_FALLBACK_TO,
-            sender: mailStore.get(MAIL_STORE_SENDER, MAIL_DEFAULT_SENDER),
-            kind: panel._tpMailKind || 'pppoe',
-            data,
-            contractNo: (st && st.creds && st.creds.login) || ERP.contractNumber(id) || '',
-        };
+        const state = { cid: id };
         panel._tpMail = state;
 
         fillLazy(panel, 'mail', renderMail(panel, state));
@@ -8861,7 +9218,7 @@
         return state;
     }
 
-    /** Обработчики блока почты: смена полей и отправка. */
+    /** Обработчики блока почты: выбор варианта и отправка. */
     function mountMail(panel) {
         const card = panel.querySelector('.tp-mail');
         if (!card) return;
@@ -8870,138 +9227,83 @@
         btn.dataset.bound = '1';
 
         const msg = card.querySelector('.tp-mail-msg');
+        const linkBox = card.querySelector('.tp-mail-link');
+        const scopeEl = card.querySelector('.tp-mail-scope');
         const say = (cls, text) => {
             if (!msg) return;
             msg.className = 'tp-msg tp-mail-msg ' + cls;
             msg.textContent = text;
         };
-
-        const toEl = card.querySelector('.tp-mail-to');
-        const fromEl = card.querySelector('.tp-mail-from');
-        const kindEl = card.querySelector('.tp-mail-kind');
-        const preview = card.querySelector('.tp-mail-preview-text');
-        const subjectEl = card.querySelector('.tp-mail-preview-subject');
-        const previewBox = card.querySelector('.tp-mail-preview');
-        const customWrap = card.querySelector('.tp-mail-custom-wrap');
-        const customEl = card.querySelector('.tp-mail-custom');
-
-        // Перерисовка формы при смене набора: у «Произвольного текста» вместо
-        // предпросмотра показываем поле ввода, а пароль не требуется.
-        const refreshPreview = () => {
-            const state = panel._tpMail || {};
-            const kind = kindEl ? kindEl.value : 'pppoe';
-            const isCustom = kind === 'custom';
-            const customText = customEl ? customEl.value : (state.customText || '');
-            panel._tpMailKind = kind;
-            panel._tpMail = Object.assign({}, state, { kind, customText });
-
-            if (customWrap) customWrap.hidden = !isCustom;
-            if (previewBox) previewBox.hidden = isCustom;
-            if (preview) preview.textContent = buildMailBody(kind, state.data, customText);
-            if (subjectEl) subjectEl.textContent = buildMailSubject(state.contractNo);
-
-            // Кнопка активна, только если есть пароль (для готовых наборов)
-            // и непустое тело письма (для произвольного текста)
-            const d = state.data || {};
-            const hasPwd = isCustom ? true
-                : ((kind === 'pppoe' || kind === 'both') ? !!d.pwdPppoe : !!d.pwdStat);
-            const hasBody = isCustom ? !!String(customText || '').trim() : true;
-            if (btn) btn.disabled = !hasPwd || !hasBody || !(toEl && toEl.value.trim());
-
-            // Подсказки пересчитываем вместе с кнопкой: они объясняют, ПОЧЕМУ
-            // она неактивна, и обязаны исчезать, когда причина ушла.
-            const hasTo = !!(toEl && toEl.value.trim());
-            const toHint = card.querySelector('.tp-mail-hint-to');
-            if (toHint) toHint.hidden = hasTo;
-            const pwdHint = card.querySelector('.tp-mail-hint-pwd');
-            if (pwdHint) pwdHint.hidden = !hasTo || hasPwd;
-            const bodyHint = card.querySelector('.tp-mail-hint-body');
-            if (bodyHint) bodyHint.hidden = !hasTo || hasBody;
+        const showLink = (pid) => {
+            if (!linkBox) return;
+            linkBox.textContent = '';
+            if (!pid) return;
+            const a = document.createElement('a');
+            a.href = '/user/process#' + encodeURIComponent(pid);
+            a.textContent = 'Открыть обращение #' + pid;
+            a.addEventListener('click', (ev) => {
+                // $$ объявлен как const и не является свойством window.
+                let api = null;
+                try {
+                    if (typeof $$ !== 'undefined' && $$ && $$.process) api = $$.process;
+                } catch (e) { /* ядро ещё не загрузилось */ }
+                if (!api && window.$$ && window.$$.process) api = window.$$.process;
+                if (api && typeof api.open === 'function') {
+                    try { ev.preventDefault(); api.open(pid); } catch (e) { /* перейдём по href */ }
+                }
+            });
+            linkBox.appendChild(a);
         };
 
-        if (kindEl) {
-            kindEl.addEventListener('change', () => {
-                refreshPreview();
-                // Поставили «Произвольный текст» — сразу в поле, чтобы печатать
-                if (kindEl.value === 'custom' && customEl) customEl.focus();
-            });
-        }
-        if (customEl) {
-            customEl.addEventListener('input', refreshPreview);
-        }
-        if (toEl) {
-            toEl.addEventListener('input', () => {
-                panel._tpMail = Object.assign({}, panel._tpMail, { to: toEl.value.trim() });
-                mailStore.set(MAIL_STORE_TO, toEl.value.trim());
-                refreshPreview();
-            });
-        }
-        if (fromEl) {
-            fromEl.addEventListener('change', () => {
-                panel._tpMail = Object.assign({}, panel._tpMail, { sender: fromEl.value });
-                mailStore.set(MAIL_STORE_SENDER, fromEl.value);
-            });
-        }
-
+        let busy = false;
         btn.addEventListener('click', async () => {
-            const state = panel._tpMail || {};
-            const cid = panel.dataset.contractId;
-            const to = toEl ? toEl.value.trim() : state.to;
-            const sender = fromEl ? fromEl.value : state.sender;
-            const kind = kindEl ? kindEl.value : 'pppoe';
-            const customText = customEl ? customEl.value : (state.customText || '');
-
-            if (!to) { say('is-bad', 'Укажите почту получателя'); return; }
-            if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
-                say('is-bad', 'Похоже, адрес указан с ошибкой: ' + to);
+            if (busy) return;
+            const info = panel._tpMail;
+            const cid = (info && info.cid) || panel.dataset.contractId;
+            if (!cid || !info) {
+                say('is-bad', 'Не удалось определить договор');
+                btn.disabled = true;
+                if (scopeEl) scopeEl.disabled = true;
                 return;
             }
-            if (kind === 'custom' && !String(customText).trim()) {
-                say('is-bad', 'Впишите текст письма');
+            const scope = scopeEl ? String(scopeEl.value || '') : '';
+            if (SEND_CREDS_OPTIONS.indexOf(scope) < 0) {
+                say('is-bad', 'Выберите вариант отправки данных для входа');
                 return;
             }
 
+            busy = true;
             btn.disabled = true;
-            say('', 'Отправляю…');
+            if (scopeEl) scopeEl.disabled = true;
+            showLink('');
+            say('', 'Создаю обращение…');
 
-            let processId = '';
+            let res = null;
             try {
-                // 1) Обращение «1 Линия» — без него сообщение в ERP не создать
-                const created = await ERP.createProcess(cid, {
-                    description: 'Выдача доступов на почту',
-                });
-                if (!created.ok) {
-                    say('is-bad', 'Не удалось создать обращение: ' + (created.message || 'причина неизвестна'));
-                    btn.disabled = false;
-                    return;
-                }
-                processId = created.id;
-
-                // 2) Само письмо — сообщение процесса нужного типа (адрес отправителя)
-                const sent = await ERP.sendProcessMessage(processId, {
-                    typeId: sender,
-                    to,
-                    subject: buildMailSubject(state.contractNo),
-                    text: buildMailBody(kind, state.data, customText),
-                });
-                if (!sent.ok) {
-                    say('is-bad', 'Письмо не отправлено: ' + (sent.message || 'причина неизвестна')
-                        + ' · обращение #' + processId + ' оставлено открытым');
-                    btn.disabled = false;
-                    return;
-                }
-
-                // 3) Обращение закрываем: письмо ушло, держать его в очереди незачем
-                const closed = await ERP.closeProcess(processId, 'Доступы отправлены на почту');
-                const closeNote = closed.ok ? '' : ' · обращение #' + processId + ' закрыть не удалось';
-
-                say('is-ok', 'Отправлено на ' + to + closeNote);
-                btn.disabled = false;
+                res = await ERP.sendLoginData(cid, { scope: scope });
             } catch (e) {
-                say('is-bad', 'Ошибка: ' + (e.message || e)
-                    + (processId ? ' · обращение #' + processId : ''));
-                btn.disabled = false;
+                res = { ok: false, id: '', closed: false, field: '', message: (e && e.message) || String(e) };
             }
+            const pid = res && res.id ? String(res.id) : '';
+            if (!res || !res.ok) {
+                if (!pid) {
+                    say('is-bad', 'Не удалось создать обращение: ' + ((res && res.message) || 'причина неизвестна'));
+                    btn.disabled = false;
+                    if (scopeEl) scopeEl.disabled = false;
+                    busy = false;
+                    return;
+                }
+                if (res.field) {
+                    say('is-bad', 'Обращение #' + pid + ' создано, но не заполнено: поле „' + res.field + '“ — '
+                        + (res.message || 'причина неизвестна') + '. Откройте обращение и заполните вручную.');
+                } else {
+                    say('is-bad', 'Обращение #' + pid + ' заполнено, но не закрыто: '
+                        + (res.message || 'причина неизвестна') + '. Откройте и закройте вручную.');
+                }
+                showLink(pid);
+                return;
+            }
+            say('is-ok', 'Обращение #' + pid + ' создано и закрыто. ERP отправляет данные для входа: ' + scope + '.');
         });
     }
 
@@ -9583,8 +9885,8 @@
             if (!a.password) return;
             // Статус аккаунта ТВ считается по ОБОИМ полям. Раньше смотрели
             // только state, из-за чего аккаунт «открыт/удален» показывался
-            // как действующий, и оператор мог отправить абоненту пароль
-            // удалённого аккаунта.
+            // как действующий, и оператор мог принять пароль удалённого
+            // аккаунта за рабочий.
             const rank = svcRank(a);
             // ERP уже отдаёт имя аккаунта с префиксом «ТВ» («ТВ bg3»),
             // поэтому добавляем свой только если его там нет — иначе
@@ -9649,8 +9951,8 @@
                     // и на договорах, где пароль статистики СОВПАДАЕТ с PPPoE
                     // (BILL0042493: оба 677048), склейка по значению подмешивала
                     // rank живого сервиса — строка переставала быть «stat»,
-                    // блоку «Отправить на почту» было нечего взять, и в письме
-                    // под подписью «личный кабинет» стоял прочерк.
+                    // и статус личного кабинета начинал зависеть от мёртвого
+                    // сервиса.
                     isStat: r.kind === 'stat',
                 });
                 return;
@@ -9715,8 +10017,8 @@
                 state: stateRank === Infinity ? '' : rankState(stateRank),
                 good: r.isStat ? r.alive > 0 : r.rank === 0,
                 // Пароль статистики помечаем явно: по значению его не отличить
-                // от пароля PPPoE (в биллинге они часто совпадают), а блоку
-                // «Отправить на почту» нужно взять именно его.
+                // от пароля PPPoE (в биллинге они часто совпадают), а статус
+                // строки со статистикой считается иначе.
                 kind: r.isStat ? 'stat' : 'svc',
                 count: r.total > 1 ? { alive: r.alive, total: r.total } : null,
                 value: r.value,
@@ -10588,7 +10890,7 @@
         loadAccesses(panel, id).catch(() => {});
 
         // Белый IP: текущие публичные адреса и свободные из категории «IPoE белые»
-        const whiteIpPromise = loadWhiteIp(panel, id).catch((e) => {
+        loadWhiteIp(panel, id).catch((e) => {
             // Истёкшую сессию показываем её собственным текстом: общее «не удалось
             // загрузить» оператор читает как сбой плагина и идёт искать причину.
             const lost = /Сессия ERP истекла/.test(e && e.message || '');
@@ -10598,16 +10900,14 @@
             return null;
         });
 
-        // Почта: логин и пароли берём из состояния «Белого IP», поэтому ждём его.
-        // Отдельного запроса к биллингу блоку не нужно — только чтение DOM.
-        whiteIpPromise
-            .then(() => loadMail(panel, id))
-            .catch((e) => {
-                const lost = /Сессия ERP истекла/.test(e && e.message || '');
-                fillLazy(panel, 'mail', lost
-                    ? `<div class="tp-err">${esc(e.message)}</div>`
-                    : '<div class="tp-hint">Не удалось подготовить письмо.</div>');
-            });
+        // Отправка данных для входа: блок только читает выбор оператора,
+        // а обращение создаёт по кнопке. От данных «Белого IP» не зависит.
+        try {
+            loadMail(panel, id);
+        } catch (e) {
+            const lost = /Сессия ERP истекла/.test(e && e.message || '');
+            fillLazy(panel, 'mail', lost ? '<div class="tp-err">' + esc(e.message) + '</div>' : '<div class="tp-hint">Не удалось показать блок отправки данных для входа.</div>');
+        }
 
         alive('balance', balanceOnce(), (bal) => {
             fillLazy(panel, 'balance', buildBalanceHtml(bal));
