@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.117
+// @version      0.72.118
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.117';
+    const SELF_VERSION = '0.72.118';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -14164,6 +14164,16 @@
         }
         const authRoot = document.getElementById('tp-auth-root');
         if (authRoot) authRoot.remove();
+        // Снег: контейнер, стили, слушатель и классы на body
+        if (procSnowVisHandler) {
+            document.removeEventListener('visibilitychange', procSnowVisHandler);
+            procSnowVisHandler = null;
+        }
+        const snowBox = document.getElementById('tp-ny-snow');
+        if (snowBox) snowBox.remove();
+        const snowStyle = document.getElementById('tp-ny-style');
+        if (snowStyle) snowStyle.remove();
+        if (document.body) document.body.classList.remove('tp-ny-idle', 'tp-ny-off');
         document.querySelectorAll('.tp-auth-head-btn').forEach((el) => el.remove());
         document.querySelectorAll('.tp-auth-inline').forEach((el) => el.remove());
         document.querySelectorAll('form[data-tp-auth-attached]').forEach((f) => {
@@ -14527,6 +14537,62 @@
     // длинная превращается в «скрипт сломался, ничего не заполняется».
     const AUTH_RETRY_BLOCK_MS = 15000;
 
+    const NY_CSS = `
+        #tp-ny-snow {
+            position: fixed; inset: 0; overflow: hidden;
+            pointer-events: none;   /* клики и выделение проходят насквозь */
+            z-index: 100;           /* выше страницы, ниже диалогов ERP */
+            contain: layout style paint;
+            --tp-ny-color: rgba(120, 150, 185, .55);
+        }
+        html[data-theme="dark"] #tp-ny-snow,
+        html[data-theme="modern-dark"] #tp-ny-snow { --tp-ny-color: rgba(220, 235, 255, .65); }
+
+        #tp-ny-snow i {
+            position: absolute; top: -10vh; left: 0;
+            font-style: normal; line-height: 1;
+            color: var(--tp-ny-color);
+            animation-name: tpNyFall;
+            animation-timing-function: linear;
+            animation-iteration-count: infinite;
+            will-change: transform;
+        }
+
+        @keyframes tpNyFall {
+            0%   { transform: translate3d(0, -10vh, 0) rotate(0deg); }
+            100% { transform: translate3d(var(--tp-ny-drift, 40px), 110vh, 0) rotate(360deg); }
+        }
+
+        /* Вариации заданы статикой: размер, скорость, задержка, снос.
+           Отрицательная задержка начинает снежинку «уже в полёте», поэтому
+           при загрузке небо не пустое и не сыплется всё разом. */
+        #tp-ny-snow i:nth-child(1)  { left:  3%; font-size: 13px; animation-duration: 19s; animation-delay:  -3s; --tp-ny-drift:  34px; }
+        #tp-ny-snow i:nth-child(2)  { left: 11%; font-size:  9px; animation-duration: 26s; animation-delay: -11s; --tp-ny-drift: -22px; }
+        #tp-ny-snow i:nth-child(3)  { left: 18%; font-size: 15px; animation-duration: 22s; animation-delay:  -7s; --tp-ny-drift:  48px; }
+        #tp-ny-snow i:nth-child(4)  { left: 26%; font-size: 10px; animation-duration: 31s; animation-delay: -19s; --tp-ny-drift: -31px; }
+        #tp-ny-snow i:nth-child(5)  { left: 34%; font-size: 12px; animation-duration: 17s; animation-delay:  -2s; --tp-ny-drift:  26px; }
+        #tp-ny-snow i:nth-child(6)  { left: 41%; font-size:  8px; animation-duration: 29s; animation-delay: -14s; --tp-ny-drift: -18px; }
+        #tp-ny-snow i:nth-child(7)  { left: 49%; font-size: 14px; animation-duration: 24s; animation-delay:  -9s; --tp-ny-drift:  41px; }
+        #tp-ny-snow i:nth-child(8)  { left: 57%; font-size: 11px; animation-duration: 21s; animation-delay: -16s; --tp-ny-drift: -27px; }
+        #tp-ny-snow i:nth-child(9)  { left: 64%; font-size: 16px; animation-duration: 34s; animation-delay:  -5s; --tp-ny-drift:  52px; }
+        #tp-ny-snow i:nth-child(10) { left: 71%; font-size:  9px; animation-duration: 27s; animation-delay: -22s; --tp-ny-drift: -24px; }
+        #tp-ny-snow i:nth-child(11) { left: 78%; font-size: 12px; animation-duration: 20s; animation-delay: -12s; --tp-ny-drift:  37px; }
+        #tp-ny-snow i:nth-child(12) { left: 85%; font-size: 10px; animation-duration: 32s; animation-delay:  -6s; --tp-ny-drift: -29px; }
+        #tp-ny-snow i:nth-child(13) { left: 92%; font-size: 14px; animation-duration: 23s; animation-delay: -18s; --tp-ny-drift:  44px; }
+        #tp-ny-snow i:nth-child(14) { left: 97%; font-size:  8px; animation-duration: 28s; animation-delay: -25s; --tp-ny-drift: -16px; }
+
+        /* Настройка ОС главнее декора: просили меньше движения — снега нет. */
+        @media (prefers-reduced-motion: reduce) {
+            #tp-ny-snow { display: none; }
+        }
+
+        /* Свёрнутая вкладка не жжёт батарею: композитор тоже отдыхает. */
+        body.tp-ny-idle #tp-ny-snow i { animation-play-state: paused; }
+
+        /* Выключено переключателем. */
+        body.tp-ny-off #tp-ny-snow { display: none; }
+    `;
+
     const AUTH_CSS = `
         /* Слой-подложка для поповера. Сам он кликов не ловит, чтобы не мешать
            шапке ERP; панель внутри включает pointer-events обратно. */
@@ -14765,6 +14831,17 @@
         }
         form .tp-auth-inline-hint.is-error { color: #ff3b30; font-weight: 600; }
         form .tp-auth-inline-hint:empty { display: none; }
+        /* --- переключатель снега ---
+           Снег — глобальный фон (состояние в localStorage, erpTpSnow),
+           переключатель живёт в панели «Автозаполнение входа». */
+        #tp-auth-root .tp-auth-snow-row {
+            display: flex; align-items: center; justify-content: space-between; gap: 10px;
+            margin: 0 0 12px; padding-top: 12px;
+            border-top: 1px solid rgba(0,0,0,.07);
+        }
+        #tp-auth-root .tp-auth-snow-label { font-size: 12.5px; color: rgba(29,29,31,.72); }
+        html[data-theme="dark"] #tp-auth-root .tp-auth-snow-label,
+        html[data-theme="modern-dark"] #tp-auth-root .tp-auth-snow-label { color: rgba(245,245,247,.75); }
     `;
 
     /**
@@ -15173,6 +15250,14 @@
         if (login) login.value = creds.login || '';
         if (pass) pass.value = creds.password || '';
         if (auto) auto.checked = creds.auto !== false;
+        // Снежинки: галочка и подпись показывают сохранённое состояние.
+        const snow = root.querySelector('.tp-auth-snow');
+        const snowText = root.querySelector('.tp-auth-snow-text');
+        if (snow) {
+            const on = procSnowEnabled();
+            if (snow.checked !== on) snow.checked = on;
+            if (snowText) snowText.textContent = on ? 'вкл' : 'выкл';
+        }
     }
 
     /**
@@ -15252,6 +15337,14 @@
                         <span class="tp-auth-switch-track"><span class="tp-auth-switch-thumb"></span></span>
                         <span class="tp-auth-switch-text">Входить автоматически</span>
                     </label>
+                    <label class="tp-auth-snow-row">
+                        <span class="tp-auth-snow-label">Снежинки на фоне</span>
+                        <span class="tp-auth-switch">
+                            <input type="checkbox" class="tp-auth-snow">
+                            <span class="tp-auth-switch-track"><span class="tp-auth-switch-thumb"></span></span>
+                            <span class="tp-auth-switch-text tp-auth-snow-text">вкл</span>
+                        </span>
+                    </label>
                     <div class="tp-auth-btns">
                         <button type="button" class="tp-auth-btn is-primary" data-act="save">Сохранить</button>
                         <button type="button" class="tp-auth-btn is-quiet" data-act="clear">Забыть</button>
@@ -15310,6 +15403,15 @@
                 const panel = root.querySelector('.tp-auth-panel');
                 if (panel) panel.hidden = true;
             }
+        });
+
+        // Снежинки: переключатель в панели. Состояние живёт в localStorage
+        // (erpTpSnow), снег — глобальный фон, поэтому он общий для всех страниц.
+        root.addEventListener('change', (e) => {
+            const el = e.target;
+            if (!el || !el.classList || !el.classList.contains('tp-auth-snow')) return;
+            procSnowApply(!!el.checked, true);
+            authFillPanelInputs(authLoad());
         });
 
         authFillPanelInputs(authLoad());
@@ -15491,6 +15593,108 @@
         authMarkSubmit();
         authSubmit(form);
     }
+
+    /* ------------------------------------------------- новогодние снежинки */
+
+    /** Слушатель visibilitychange для снега: пауза в скрытой вкладке. */
+    let procSnowVisHandler = null;
+
+    /** Вставка стилей снега (один <style> на страницу). */
+    function procInjectSnowStyle() {
+        if (document.getElementById('tp-ny-style')) return;
+        const host = document.head || document.documentElement;
+        if (!host) return;
+        const el = document.createElement('style');
+        el.id = 'tp-ny-style';
+        el.textContent = NY_CSS;
+        host.appendChild(el);
+    }
+
+    /*
+     * Ключ настройки снега в localStorage. Отсутствие ключа — «включено»:
+     * декор сезонный, заставлять оператора включать его руками незачем.
+     * Значение '0' — единственный способ выключить, переживает перезагрузку.
+     */
+    const NY_KEY = 'erpTpSnow';
+
+    /** Сколько снежинок. Больше — заметнее, но и слоёв больше. */
+    const NY_FLAKES = 14;
+
+    /** Состояние снега: включён, если ключ не равен '0'. */
+    function procSnowEnabled() {
+        try { return window.localStorage.getItem(NY_KEY) !== '0'; } catch (e) { return true; }
+    }
+
+    /**
+     * Монтаж снега: контейнер и снежинки.
+     *
+     * Идемпотентно — вызывается при старте (waitAndInit) и при показе панели.
+     * Если контейнер уже есть, выходим сразу: пересоздание 14 узлов каждые
+     * 10 секунд было бы ровно той нагрузкой, которой этот декор избегает.
+     */
+    function procMountSnow() {
+        procInjectSnowStyle();
+
+        const head = document.querySelector('#head');
+        const existing = document.getElementById('tp-ny-snow');
+        if (existing) {
+            // Настройка могла измениться в другой вкладке — применяем её
+            procSnowApply(procSnowEnabled(), false);
+            return existing;
+        }
+        // Без шапки ERP не на чем рисовать (страница входа и подобное)
+        if (!head) return null;
+
+        const box = document.createElement('div');
+        box.id = 'tp-ny-snow';
+        box.setAttribute('aria-hidden', 'true');
+        // Глиф текстовый: ни картинок, ни шрифтов, ни запросов
+        box.innerHTML = new Array(NY_FLAKES + 1).join('<i>\u2744</i>');
+        document.body.appendChild(box);
+
+        procSnowApply(procSnowEnabled(), false);
+        procBindSnowVisibility();
+        return box;
+    }
+
+    /**
+     * Применить состояние.
+     *
+     * onlyToggle = true — не писать в localStorage (вызов из монтажа, где
+     * значение только что прочитано оттуда же). Иначе каждая перерисовка
+     * панели писала бы в хранилище одно и то же.
+     */
+    function procSnowApply(on, persist) {
+        const enabled = !!on;
+        if (document.body) document.body.classList.toggle('tp-ny-off', !enabled);
+
+        // Переключатель в панели «Автозаполнение входа»: галочка и подпись
+        const chk = document.querySelector('.tp-auth-snow');
+        if (chk && chk.checked !== enabled) chk.checked = enabled;
+        const text = document.querySelector('.tp-auth-snow-text');
+        if (text) text.textContent = enabled ? 'вкл' : 'выкл';
+
+        if (persist !== false) {
+            try { window.localStorage.setItem(NY_KEY, enabled ? '1' : '0'); } catch (e) { /* приватный режим */ }
+        }
+    }
+
+    /**
+     * Пауза в скрытой вкладке.
+     *
+     * Слушатель один на документ и срабатывает только при переключении
+     * вкладки — не в кадре. Снимается в teardown().
+     */
+    function procBindSnowVisibility() {
+        if (procSnowVisHandler) return;
+        procSnowVisHandler = () => {
+            if (!document.body) return;
+            document.body.classList.toggle('tp-ny-idle', !!document.hidden);
+        };
+        document.addEventListener('visibilitychange', procSnowVisHandler);
+        procSnowVisHandler();
+    }
+
 
     /* --------------------------------------------- проверка обновлений */
 
@@ -15851,6 +16055,10 @@
         watch();
 
         dropLegacyTaskTabs();
+
+        // Снежинки: сезонный фон. Монтируем сразу и держим в течении
+        // visibilitychange, чтобы скрытая вкладка не жгла батарею.
+        try { procMountSnow(); } catch (e) { /* без снега всё остальное работает */ }
 
         // Отметка могла остаться с прошлой загрузки: оператор нажал «Обновить»,
         // ушёл ставить версию и вернулся уже через F5. Тогда перезагружать не
