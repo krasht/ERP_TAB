@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.107
+// @version      0.72.108
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.107';
+    const SELF_VERSION = '0.72.108';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -232,6 +232,10 @@
     const SEND_CREDS_THEME_OPTION = 'Договор';
     const SEND_CREDS_REASON_FIELD = 'Причина обращения';
     const SEND_CREDS_REASON_OPTION = 'Предоставление логина / пароля';
+    // «Договор» в обращении — не поле таблицы параметров, а привязка
+    // процесса к договору (contract:bill). Поэтому подпись параметра здесь
+    // нужна только для текста ошибки, а заполненность договора проверяется
+    // по привязке и по заголовку формы обращения.
     const SEND_CREDS_CONTRACT_FIELD = 'Договор';
     const SEND_CREDS_APPLICANT_FIELD = 'Заявитель';
     const SEND_CREDS_APPLICANT_OPTION = 'Абонент';
@@ -1921,36 +1925,42 @@
                 let contractNo = '';
                 let contractValues = [];
                 let contractField = null;
+                // Договор в этом шаблоне процесса — привязка contract:bill,
+                // которую сделал createProcess. Поле таблицы параметров с
+                // подписью «Договор» ищем только как запасной путь: если
+                // шаблон когда-нибудь его заведёт, значение запишется, а
+                // если нет — обращение всё равно корректно.
+                const refs = processContractRefs(doc);
                 if (contractId) {
                     contractNo = String(this.contractNumber(contractId) || '').trim() || contractId;
-                    contractValues = [contractNo, contractId];
+                    contractValues = [contractNo, contractId].concat(refs.numbers, refs.ids);
                 } else {
                     // У уже созданного обращения договор мог остаться
                     // незаполненным (старый сбой на теме). Берём договор из
-                    // самого поля, чтобы не подставить договор другой
+                    // самой формы — из привязки, а если её нет, из поля
+                    // параметра, — чтобы не подставить договор другой
                     // открытой карточки.
-                    try {
+                    contractValues = refs.numbers.concat(refs.ids);
+                    if (!contractValues.length) {
                         contractField = await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, {
                             processId: id,
+                            optional: true,
                             match: function (d) { return processContractExistingValues(d).length > 0; },
                         });
-                    } catch (e) {
-                        contractField = null;
+                        if (contractField) contractValues = processContractExistingValues(contractField);
                     }
-                    if (contractField) {
-                        contractValues = processContractExistingValues(contractField);
-                        contractNo = String(contractValues[0] || '');
-                    }
+                    contractNo = String(contractValues[0] || '');
                 }
                 if (!contractValues.length) {
                     throw new Error('в обращении не заполнен договор — передайте его ID третьим аргументом fillLoginData');
                 }
                 data = contractField || await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, {
                     processId: id,
+                    optional: true,
                     match: function (d) { return processContractFieldMatches(d, contractValues); },
                 });
-                if (data.kind !== 'list' && data.kind !== 'text') throw new Error('поле не поддерживает заполнение');
-                if (!processContractFieldContains(data, contractValues)) {
+                if (data && data.kind !== 'list' && data.kind !== 'text') throw new Error('поле не поддерживает заполнение');
+                if (data && !processContractFieldContains(data, contractValues)) {
                     if (data.kind === 'list') {
                         target = findContractOption(data, contractValues);
                         if (!target) throw new Error('договор ' + contractNo + ' не найден в списке поля');
@@ -1962,9 +1972,19 @@
                     doc = await loadProcessForm(id);
                     data = await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, {
                         processId: id,
+                        optional: true,
                         match: function (d) { return processContractFieldMatches(d, contractValues); },
                     });
-                    if (!processContractFieldContains(data, contractValues)) throw new Error('значение «' + contractNo + '» не подтвердилось после сохранения');
+                    if (!data || !processContractFieldContains(data, contractValues)) {
+                        throw new Error('значение «' + contractNo + '» не подтвердилось после сохранения');
+                    }
+                }
+                // Поля-параметра нет — договор должен быть привязан к обращению.
+                // Без привязки ERP не знает, по какому договору отправлять
+                // письмо и push, и закрытие обращения было бы пустым.
+                if (!processContractLinked(doc, contractValues)) {
+                    throw new Error('обращение не привязано к договору ' + contractNo
+                        + ' — проверьте блок «Привязки» обращения');
                 }
 
                 field = SEND_CREDS_REASON_FIELD;
@@ -1974,7 +1994,12 @@
                 if (!target) {
                     // В некоторых темах уровень «Договор» — отдельный вариант
                     // того же списка: сначала выбираем его, затем перечитываем.
-                    const level = findOption(data, SEND_CREDS_THEME_OPTION);
+                    let level = null;
+                    try {
+                        level = findOption(data, SEND_CREDS_THEME_OPTION);
+                    } catch (e) {
+                        level = null;
+                    }
                     if (level && !processIsUnsetOption(level) && !processFieldMatchesOption(data, level)) {
                         saved = await this.setProcessParam(id, data.paramId, [processValueWithColon(level.value)]);
                         if (!saved || !saved.ok) throw new Error('ERP не сохранила уровень причины: ' + ((saved && saved.message) || 'нет ответа'));
@@ -1983,7 +2008,10 @@
                         target = findReasonOption(data);
                     }
                 }
-                if (!target) throw new Error('вариант «' + SEND_CREDS_REASON_OPTION + '» не найден');
+                if (!target) {
+                    throw new Error('вариант «' + SEND_CREDS_REASON_OPTION + '» не найден в списке причин'
+                        + ' (есть: ' + processOptionTitles(data, 6) + ')');
+                }
                 if (!processFieldMatchesOption(data, target)) {
                     saved = await this.setProcessParam(id, data.paramId, [processValueWithColon(target.value)]);
                     if (!saved || !saved.ok) throw new Error('ERP не сохранила значение: ' + ((saved && saved.message) || 'нет ответа'));
@@ -1996,11 +2024,19 @@
                 field = SEND_CREDS_LABEL;
                 data = await findProcessField(doc, SEND_CREDS_LABEL, {
                     processId: id,
+                    optional: true,
                     match: function (d) { return processHasOption(d, scope); },
                 });
-                target = findOption(data, scope);
-                if (!target || processIsUnsetOption(target)) throw new Error('вариант «' + scope + '» не найден');
-                if (!processFieldMatchesOption(data, target)) {
+                // Поля «Отправить данные для входа» в шаблоне может не быть:
+                // тогда ERP отправляет то, что предусмотрено причиной, и
+                // вариант оператора учесть нечем. Не падаем — предупреждаем.
+                const scopeNote = data
+                    ? ''
+                    : 'В шаблоне обращения нет поля «' + SEND_CREDS_LABEL + '»: вариант «' + scope
+                        + '» ERP не учла, отправлено то, что предусмотрено причиной.';
+                target = data ? findOption(data, scope) : null;
+                if (data && (!target || processIsUnsetOption(target))) throw new Error('вариант «' + scope + '» не найден');
+                if (data && !processFieldMatchesOption(data, target)) {
                     const raw = String(target.value == null ? '' : target.value).trim();
                     if (!raw) throw new Error('у варианта «' + scope + '» нет значения');
                     const attempts = raw.indexOf(':') >= 0 ? [raw] : [raw, raw + ':'];
@@ -2015,6 +2051,7 @@
                         doc = await loadProcessForm(id);
                         data = await findProcessField(doc, SEND_CREDS_LABEL, {
                             processId: id,
+                            optional: true,
                             match: function (d) { return processHasOption(d, scope); },
                         });
                         target = findOption(data, scope);
@@ -2052,9 +2089,11 @@
                 field = SEND_CREDS_CONTRACT_FIELD;
                 data = await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, {
                     processId: id,
+                    optional: true,
                     match: function (d) { return processContractFieldMatches(d, contractValues); },
                 });
-                if (!processContractFieldContains(data, contractValues)) throw new Error('договор ' + contractNo + ' не сохранился');
+                if (data && !processContractFieldContains(data, contractValues)) throw new Error('договор ' + contractNo + ' не сохранился');
+                if (!data && !processContractLinked(doc, contractValues)) throw new Error('договор ' + contractNo + ' не сохранился');
 
                 field = SEND_CREDS_REASON_FIELD;
                 data = await findProcessField(doc, SEND_CREDS_REASON_FIELD, { processId: id, paramId: PROCESS_PARAM_REASON });
@@ -2064,10 +2103,13 @@
                 field = SEND_CREDS_LABEL;
                 data = await findProcessField(doc, SEND_CREDS_LABEL, {
                     processId: id,
+                    optional: true,
                     match: function (d) { return processHasOption(d, scope); },
                 });
-                target = findOption(data, scope);
-                if (!target || !processFieldMatchesOption(data, target)) throw new Error('вариант «' + scope + '» не сохранился');
+                if (data) {
+                    target = findOption(data, scope);
+                    if (!target || !processFieldMatchesOption(data, target)) throw new Error('вариант «' + scope + '» не сохранился');
+                }
 
                 if (applicantVisible || processHasParam(doc, PROCESS_PARAM_APPLICANT)) {
                     field = SEND_CREDS_APPLICANT_FIELD;
@@ -2088,9 +2130,10 @@
                 // Текст ответа ERP на закрытие передаём наверх: если ERP
                 // сообщает, куда ушло письмо или почему push не отправлен,
                 // оператор увидит это в блоке, а не только в обращении.
+                const note = erpNote(closed && closed.message);
                 return {
                     ok: true, id, closed: true, field: '',
-                    message: erpNote(closed && closed.message),
+                    message: scopeNote ? (scopeNote + (note ? ' ' + note : '')) : note,
                     requestId: id, text: scope,
                 };
             } catch (e) {
@@ -4316,19 +4359,51 @@
         return false;
     }
 
-    function findReasonOption(field) {
-        const target = processOptionKey(SEND_CREDS_REASON_OPTION);
+    /**
+     * Вариант по подписи, в том числе с уровнем темы: в ERP у списка причин
+     * подпись бывает и «Предоставление логина / пароля», и «Договор
+     * Предоставление логина / пароля». Сначала точное совпадение, затем
+     * совпадение с префиксом «Тема …» — оно однозначно. Неоднозначность —
+     * ошибка, чтобы не выбрать не тот вариант.
+     */
+    function findOptionByLevel(field, label, level) {
         const options = (field && field.options) || [];
-        const hits = options.filter((o) => !processIsUnsetOption(o) && processOptionKey(o.text).indexOf(target) >= 0);
+        const exact = findOption(field, label);
+        if (exact) return exact;
+        const key = processOptionKey(label);
+        if (!key) return null;
+        const hits = options.filter((o) => {
+            if (processIsUnsetOption(o)) return false;
+            const text = processOptionKey(o.text);
+            return text === key || text.slice(-key.length - 1) === ' ' + key;
+        });
         if (!hits.length) return null;
         if (hits.length === 1) return hits[0];
-        const exact = hits.filter((o) => processOptionKey(o.text) === target);
-        if (exact.length === 1) return exact[0];
         const withLevel = hits.filter((o) => {
-            return processOptionKey(o.text) === processOptionKey(SEND_CREDS_THEME_OPTION + ' ' + SEND_CREDS_REASON_OPTION);
+            return processOptionKey(o.text) === processOptionKey(String(level || '') + ' ' + label);
         });
         if (withLevel.length === 1) return withLevel[0];
-        throw new Error('вариант «' + SEND_CREDS_REASON_OPTION + '» найден несколько раз');
+        throw new Error('вариант «' + label + '» найден несколько раз');
+    }
+
+    /**
+     * Несколько подписей вариантов для текста ошибки. Когда нужного варианта
+     * в списке нет, оператор должен увидеть, что там есть на самом деле, —
+     * иначе причину приходится выяснять открытием обращения.
+     */
+    function processOptionTitles(field, limit) {
+        const options = (field && field.options) || [];
+        const names = options
+            .filter((o) => !processIsUnsetOption(o))
+            .map((o) => processPlainText(o.text))
+            .filter((t) => !!t);
+        const max = limit > 0 ? limit : 6;
+        if (names.length <= max) return names.join(', ') || 'список пуст';
+        return names.slice(0, max).join(', ') + ' и ещё ' + (names.length - max);
+    }
+
+    function findReasonOption(field) {
+        return findOptionByLevel(field, SEND_CREDS_REASON_OPTION, SEND_CREDS_THEME_OPTION);
     }
 
     function findContractOption(field, candidates) {
@@ -4575,6 +4650,59 @@
         return el ? String(el.getAttribute('value') || el.value || '').trim() : '';
     }
 
+    /**
+     * Договор обращения: его номер и ID. В шаблоне «Контактный центр /
+     * Обращение абонента АО и ТП» договор не поле таблицы параметров, а
+     * привязка процесса к объекту contract:bill — ERP показывает её блоком
+     * «Привязки» («Договор:BGBilling» и ссылка на номер договора) и в
+     * заголовке формы («Название … (BILL0008368)»). Поэтому договор читаем
+     * оттуда, а не ищем параметр с подписью «Договор»: такого параметра нет,
+     * и поиск по подписи падал с «не удалось определить параметр поля».
+     *
+     * Возвращает { numbers: [номер…], ids: [ID…] }. Пустые массивы значат
+     * «привязки к договору в форме нет».
+     */
+    function processContractRefs(doc) {
+        const numbers = [];
+        const ids = [];
+        const push = (list, raw) => {
+            const v = String(raw == null ? '' : raw).trim();
+            if (v && list.indexOf(v) < 0) list.push(v);
+        };
+        if (!doc) return { numbers, ids };
+
+        // Ссылки на карточку договора: ERP открывает их через
+        // $$.bgbilling.contract.open('bill', <ID>).
+        Array.from(doc.querySelectorAll('a[onclick]')).forEach((a) => {
+            const m = String(a.getAttribute('onclick') || '').match(/contract\.open\(\s*['"][^'"]*['"]\s*,\s*(\d+)/);
+            if (!m) return;
+            push(ids, m[1]);
+            push(numbers, processPlainText(a.textContent));
+        });
+
+        // Заголовок формы: «Название … (BILL0008368)». Полное название бывает
+        // длинным, поэтому ограничиваемся последними скобками строки.
+        const b = doc.querySelector('b');
+        if (b) {
+            const m = processPlainText(b.textContent).match(/\(([^()]{2,40})\)\s*$/);
+            if (m) push(numbers, m[1]);
+        }
+        return { numbers, ids };
+    }
+
+    /** Есть ли в форме обращения привязка к договору, который нам нужен. */
+    function processContractLinked(doc, candidates) {
+        const refs = processContractRefs(doc);
+        if (!refs.ids.length && !refs.numbers.length) return false;
+        const all = refs.ids.concat(refs.numbers);
+        const list = (candidates || []).filter((v) => !!String(v == null ? '' : v).trim());
+        if (!list.length) return true;
+        for (let i = 0; i < list.length; i++) {
+            if (processContractTextMatches(list[i], all)) return true;
+        }
+        return false;
+    }
+
     async function fetchProcessParam(processId, paramId, tableId) {
         const parts = [
             'objectType=process',
@@ -4616,6 +4744,10 @@
         const processId = String(o.processId || '').trim();
         const knownParamId = String(o.paramId || '').trim();
         const match = typeof o.match === 'function' ? o.match : null;
+        // Необязательное поле: в этом шаблоне процесса его может не быть
+        // вовсе (так устроен «Договор» — это привязка, а не параметр).
+        // Тогда возвращаем null, и вызывающий код решает сам.
+        const optional = !!o.optional;
         if (!doc) throw new Error('форма обращения не загружена');
         // При известном paramId идём по input[name="paramId"], а не по
         // строкам: у ERP бывают строки с несколькими формами и поля без
@@ -4631,6 +4763,7 @@
             throw new Error('поле «' + label + '» привязано к другому параметру');
         }
         if (!rows.length && !knownParamId) {
+            if (optional) return null;
             throw new Error('не удалось определить параметр поля «' + label + '»');
         }
         if (!processId) throw new Error('не указан ID обращения');
@@ -4676,9 +4809,11 @@
             }
         }
         if (match) {
+            if (optional) return null;
             throw new Error('поле «' + label + '» не найдено'
                 + (lastError ? ': ' + lastError : ''));
         }
+        if (optional) return null;
         throw new Error(lastError || ('поле «' + label + '» не найдено'));
     }
 
