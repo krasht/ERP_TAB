@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.108
+// @version      0.72.109
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.108';
+    const SELF_VERSION = '0.72.109';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -2022,6 +2022,15 @@
                 }
 
                 field = SEND_CREDS_LABEL;
+                // Поле варианта ERP подгружает в форму не сразу: в новом
+                // обращении его нет, оно появляется только после сохранения
+                // причины «Предоставление логина / пароля» (проверено на
+                // живом обращении: до причины в форме 9 параметров, после —
+                // 10, добавился 617 «Отправить данные для входа»).
+                // Поэтому форму перечитываем здесь, а не берём прочитанную
+                // в начале: иначе вариант оставался незаполненным, и ERP
+                // отправляла не то, что выбрал оператор.
+                doc = await loadProcessForm(id);
                 data = await findProcessField(doc, SEND_CREDS_LABEL, {
                     processId: id,
                     optional: true,
@@ -2106,6 +2115,8 @@
                     optional: true,
                     match: function (d) { return processHasOption(d, scope); },
                 });
+                // Поле есть — вариант обязателен. Поля нет — это шаблон без
+                // него: причина уже задаёт отправку, и падать не за что.
                 if (data) {
                     target = findOption(data, scope);
                     if (!target || !processFieldMatchesOption(data, target)) throw new Error('вариант «' + scope + '» не сохранился');
