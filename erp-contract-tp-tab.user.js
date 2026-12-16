@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.114
+// @version      0.72.115
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.114';
+    const SELF_VERSION = '0.72.115';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -9071,6 +9071,68 @@
     }
 
     /**
+     * Точечное обновление блоков после доверительного платежа.
+     *
+     * Платёж понижает лимит договора. От лимита зависят ровно три вещи:
+     * блок «Лимит и задания» (текущий лимит, история изменений, задания на
+     * возврат), денежный блок («запас до блокировки» и вердикт) и история
+     * лимитов в нём же. Остальная панель — тариф, сессии, оборудование,
+     * примечания — от лимита не зависит и перезапрашивать её незачем.
+     *
+     * Раньше здесь стоял applyContent(): панель собиралась заново, и оператор
+     * на секунду терял из вида карточку — вместе с введённым сроком платежа.
+     *
+     * Каждый шаг в своём try/catch: сбой истории лимитов не должен мешать
+     * показать сам новый лимит.
+     */
+    async function refreshAfterLimitChange(panel) {
+        if (!panel || !document.contains(panel)) return;
+        const id = panel.dataset.contractId || ERP.contractId(panel.closest('#content > div[id^="contract_bill-"]'));
+        if (!id) return;
+
+        const generation = genOf(panel);
+        // Лимит и баланс читаем мимо кэша: только что записанное значение
+        // лежит в ERP, а в кэше — прежнее.
+        netDrop(/limit|balance|npay/i);
+        panel._tpOnce = null;
+
+        // Блок «Лимит и задания»: текущий лимит, история, задания на возврат.
+        if (panel.querySelector('.tp-lazy[data-lazy="limit"]')) {
+            try {
+                const data = await ERP.limitInfo(id);
+                if (genOf(panel) === generation && document.contains(panel)) {
+                    const limitNum = toNum(data && data.limit);
+                    fillLazy(panel, 'limit', renderLimit(data, limitNum));
+                    // Контекст денежного блока — чтобы вердикт и запас
+                    // считались по новому лимиту, а не по прежнему.
+                    if (panel._tpCtx && Number.isFinite(limitNum)) panel._tpCtx.limitNum = limitNum;
+                }
+            } catch (e) { /* блок останется прежним */ }
+        }
+
+        // Баланс нужен сразу двум блокам — читаем один раз.
+        // Понижение лимита могло отразиться и на остатке, и на «запасе
+        // до блокировки», поэтому мимо кэша.
+        try {
+            const bal = await ERP.balance(id);
+            if (genOf(panel) === generation && document.contains(panel) && bal) {
+                // Денежный блок: запас до блокировки и вердикт считаются по лимиту.
+                if (panel._tpCtx) {
+                    if (bal.out != null) panel._tpCtx.outNum = toNum(bal.out);
+                    panel._tpCtx.balanceUnreliable = !!bal.unreliable;
+                    panel._tpCtx.cardOut = bal.cardOut;
+                    panel._tpCtx.reportOut = bal.reportOut;
+                    refreshMoney(panel);
+                }
+                // Блок «Баланс»: та же цифра, но в своём оформлении.
+                if (panel.querySelector('.tp-lazy[data-lazy="balance"]')) {
+                    fillLazy(panel, 'balance', buildBalanceHtml(bal));
+                }
+            }
+        } catch (e) { /* блоки останутся прежними */ }
+    }
+
+    /**
      * Обработчик единственной кнопки блока «Белый IP».
      *
      * Раньше здесь было четыре независимых обработчика: «Навесить белый IP»,
@@ -13285,7 +13347,16 @@
                     msg.className = 'tp-msg is-ok';
                     msg.textContent = `Лимит ${fmt(limit)} > ${fmt(newLimit)} ₽ на ${daysNum} дн. ` +
                         'Услуги откроются в течение ~15 минут (проверка шлюзов IPN).';
-                    setTimeout(() => applyContent(panel, contentBuilder), 900);
+                    // Обновляем ТОЛЬКО блоки, которые зависят от лимита, а не
+                    // панель целиком. Раньше здесь стоял applyContent(): на
+                    // экране мигала заглушка «Загрузка данных договора…»,
+                    // сбрасывался введённый срок и комментарий, прокрутка
+                    // прыгала в начало. Меняются же три вещи: сам лимит
+                    // (блок «Лимит и задания»), денежный блок (запас до
+                    // блокировки и вердикт) и история лимитов.
+                    setTimeout(() => {
+                        refreshAfterLimitChange(panel).catch(() => null);
+                    }, 900);
                 }
             } catch (e) {
                 msg.className = 'tp-msg is-bad';
