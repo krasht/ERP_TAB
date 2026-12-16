@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.111
+// @version      0.72.112
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.111';
+    const SELF_VERSION = '0.72.112';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -1950,10 +1950,10 @@
                 if (!processFieldMatchesOption(data, target)) {
                     saved = await this.setProcessParam(id, data.paramId, [processValueWithColon(target.value)]);
                     if (!saved || !saved.ok) throw new Error('ERP не сохранила значение: ' + ((saved && saved.message) || 'нет ответа'));
-                    doc = await loadProcessForm(id);
-                    data = await findProcessField(doc, SEND_CREDS_THEME_FIELD, { processId: id, paramId: PROCESS_PARAM_THEME });
-                    target = findOption(data, SEND_CREDS_THEME_OPTION);
-                    if (!target || !processFieldMatchesOption(data, target)) throw new Error('значение «' + SEND_CREDS_THEME_OPTION + '» не подтвердилось после сохранения');
+                    // Перечитывать форму здесь не нужно: значение темы уже
+                    // известно (оно только что записано), а подтверждается оно
+                    // один раз — итоговой проверкой по свежей форме ниже.
+                    // Лишний GET формы на каждом шаге — это +80 мс к отправке.
                 }
 
                 field = SEND_CREDS_CONTRACT_FIELD;
@@ -2006,15 +2006,10 @@
                         saved = await this.setProcessParam(id, data.paramId, [contractNo]);
                     }
                     if (!saved || !saved.ok) throw new Error('ERP не сохранила значение: ' + ((saved && saved.message) || 'нет ответа'));
-                    doc = await loadProcessForm(id);
-                    data = await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, {
-                        processId: id,
-                        optional: true,
-                        match: function (d) { return processContractFieldMatches(d, contractValues); },
-                    });
-                    if (!data || !processContractFieldContains(data, contractValues)) {
-                        throw new Error('значение «' + contractNo + '» не подтвердилось после сохранения');
-                    }
+                    // Повторное чтение поля здесь не нужно: значение только
+                    // что записано, а подтверждается оно итоговой проверкой
+                    // по свежей форме. Экономим GET формы на этом шаге.
+                    data = { paramId: data.paramId, kind: data.kind };
                 }
                 // Поля-параметра нет — договор должен быть привязан к обращению.
                 // Без привязки ERP не знает, по какому договору отправлять
@@ -2052,10 +2047,8 @@
                 if (!processFieldMatchesOption(data, target)) {
                     saved = await this.setProcessParam(id, data.paramId, [processValueWithColon(target.value)]);
                     if (!saved || !saved.ok) throw new Error('ERP не сохранила значение: ' + ((saved && saved.message) || 'нет ответа'));
-                    doc = await loadProcessForm(id);
-                    data = await findProcessField(doc, SEND_CREDS_REASON_FIELD, { processId: id, paramId: PROCESS_PARAM_REASON });
-                    target = findReasonOption(data);
-                    if (!target || !processFieldMatchesOption(data, target)) throw new Error('значение «' + SEND_CREDS_REASON_OPTION + '» не подтвердилось после сохранения');
+                    // Подтверждение придёт итоговой проверкой по свежей форме:
+                    // перечитывать форму сразу после сохранения не нужно.
                 }
 
                 field = SEND_CREDS_LABEL;
@@ -2086,7 +2079,6 @@
                     const raw = String(target.value == null ? '' : target.value).trim();
                     if (!raw) throw new Error('у варианта «' + scope + '» нет значения');
                     const attempts = raw.indexOf(':') >= 0 ? [raw] : [raw, raw + ':'];
-                    let confirmed = false;
                     let lastError = '';
                     for (let i = 0; i < attempts.length; i++) {
                         saved = await this.setProcessParam(id, data.paramId, [attempts[i]]);
@@ -2094,20 +2086,13 @@
                             lastError = 'ERP не сохранила значение: ' + ((saved && saved.message) || 'нет ответа');
                             continue;
                         }
-                        doc = await loadProcessForm(id);
-                        data = await findProcessField(doc, SEND_CREDS_LABEL, {
-                            processId: id,
-                            optional: true,
-                            match: function (d) { return processHasOption(d, scope); },
-                        });
-                        target = findOption(data, scope);
-                        if (target && processFieldMatchesOption(data, target)) {
-                            confirmed = true;
-                            break;
-                        }
-                        lastError = 'значение «' + scope + '» не подтвердилось после сохранения';
+                        // Сохранилось — дальше проверяет итоговая сверка по
+                        // свежей форме (ниже). Перечитывать форму после
+                        // каждой попытки — два лишних GET на ровном месте.
+                        lastError = '';
+                        break;
                     }
-                    if (!confirmed) throw new Error(lastError || 'значение не подтвердилось');
+                    if (lastError) throw new Error(lastError);
                 }
 
                 field = SEND_CREDS_APPLICANT_FIELD;
@@ -2127,42 +2112,80 @@
 
                 // Итоговая проверка только по свежей форме: пустое тело
                 // parameterUpdate — норма, поэтому сохранение ещё не подтверждение.
+                //
+                // Все параметры читаются ОДНОВРЕМЕННО: каждый — отдельный POST
+                // parameterGet, и последовательно это четыре круга до ERP
+                // (по замеру ~16 мс каждый на локальной сети и заметно больше
+                // на внешней). Параллельно — один круг. Порядок проверок
+                // сохранён: сначала тема, затем договор, причина, вариант,
+                // заявитель, — чтобы при нескольких сбоях оператор видел то же
+                // первое поле, что и раньше.
+                // Ошибку каждого чтения ловим отдельно: Promise.all на первом
+                // же отказе бросил бы исключение, а остальные чтения остались
+                // бы без обработчика — и вместо понятной причины оператор
+                // получил бы «unhandled rejection» в консоли.
+                const readParam = (label, opts) => findProcessField(doc, label, opts)
+                    .then((v) => ({ value: v, error: '' }), (e) => ({ value: null, error: (e && e.message) || String(e) }));
+                const reads = await Promise.all([
+                    readParam(SEND_CREDS_THEME_FIELD, { processId: id, paramId: PROCESS_PARAM_THEME }),
+                    readParam(SEND_CREDS_REASON_FIELD, { processId: id, paramId: PROCESS_PARAM_REASON }),
+                    readParam(SEND_CREDS_LABEL, {
+                        processId: id,
+                        optional: true,
+                        match: function (d) { return processHasOption(d, scope); },
+                    }),
+                    readParam(SEND_CREDS_APPLICANT_FIELD, { processId: id, paramId: PROCESS_PARAM_APPLICANT }),
+                    readParam(SEND_CREDS_CONTRACT_FIELD, {
+                        processId: id,
+                        optional: true,
+                        match: function (d) { return processContractFieldMatches(d, contractValues); },
+                    }),
+                ]);
+                const themeRead = reads[0];
+                const reasonRead = reads[1];
+                const scopeRead = reads[2];
+                const applicantRead = reads[3];
+                const contractRead = reads[4];
+                // Достаём значения: error непустой — параметр прочитать не
+                // удалось, и это и есть причина сбоя на этом поле.
+                const themeVal = themeRead.value;
+                const reasonVal = reasonRead.value;
+                const scopeVal = scopeRead.value;
+                const applicantVal = applicantRead.value;
+                const contractVal = contractRead.value;
+
                 field = SEND_CREDS_THEME_FIELD;
-                data = await findProcessField(doc, SEND_CREDS_THEME_FIELD, { processId: id, paramId: PROCESS_PARAM_THEME });
-                target = findOption(data, SEND_CREDS_THEME_OPTION);
-                if (!target || !processFieldMatchesOption(data, target)) throw new Error('тема «' + SEND_CREDS_THEME_OPTION + '» не сохранилась');
+                if (!themeVal) throw new Error(themeRead.error || ('тема «' + SEND_CREDS_THEME_OPTION + '» не сохранилась'));
+                target = findOption(themeVal, SEND_CREDS_THEME_OPTION);
+                if (!target || !processFieldMatchesOption(themeVal, target)) throw new Error('тема «' + SEND_CREDS_THEME_OPTION + '» не сохранилась');
 
                 field = SEND_CREDS_CONTRACT_FIELD;
-                data = await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, {
-                    processId: id,
-                    optional: true,
-                    match: function (d) { return processContractFieldMatches(d, contractValues); },
-                });
-                if (data && !processContractFieldContains(data, contractValues)) throw new Error('договор ' + contractNo + ' не сохранился');
-                if (!data && !processContractLinked(doc, contractValues)) throw new Error('договор ' + contractNo + ' не сохранился');
+                if (contractRead.error) throw new Error(contractRead.error);
+                if (contractVal && !processContractFieldContains(contractVal, contractValues)) {
+                    throw new Error('договор ' + contractNo + ' не сохранился');
+                }
+                if (!contractVal && !processContractLinked(doc, contractValues)) {
+                    throw new Error('договор ' + contractNo + ' не сохранился');
+                }
 
                 field = SEND_CREDS_REASON_FIELD;
-                data = await findProcessField(doc, SEND_CREDS_REASON_FIELD, { processId: id, paramId: PROCESS_PARAM_REASON });
-                target = findReasonOption(data);
-                if (!target || !processFieldMatchesOption(data, target)) throw new Error('причина «' + SEND_CREDS_REASON_OPTION + '» не сохранилась');
+                if (!reasonVal) throw new Error(reasonRead.error || ('причина «' + SEND_CREDS_REASON_OPTION + '» не сохранилась'));
+                target = findReasonOption(reasonVal);
+                if (!target || !processFieldMatchesOption(reasonVal, target)) throw new Error('причина «' + SEND_CREDS_REASON_OPTION + '» не сохранилась');
 
-                field = SEND_CREDS_LABEL;
-                data = await findProcessField(doc, SEND_CREDS_LABEL, {
-                    processId: id,
-                    optional: true,
-                    match: function (d) { return processHasOption(d, scope); },
-                });
                 // Поле есть — вариант обязателен. Поля нет — это шаблон без
                 // него: причина уже задаёт отправку, и падать не за что.
-                if (data) {
-                    target = findOption(data, scope);
-                    if (!target || !processFieldMatchesOption(data, target)) throw new Error('вариант «' + scope + '» не сохранился');
+                field = SEND_CREDS_LABEL;
+                if (scopeRead.error) throw new Error(scopeRead.error);
+                if (scopeVal) {
+                    target = findOption(scopeVal, scope);
+                    if (!target || !processFieldMatchesOption(scopeVal, target)) throw new Error('вариант «' + scope + '» не сохранился');
                 }
 
                 if (applicantVisible || processHasParam(doc, PROCESS_PARAM_APPLICANT)) {
                     field = SEND_CREDS_APPLICANT_FIELD;
-                    data = await findProcessField(doc, SEND_CREDS_APPLICANT_FIELD, { processId: id, paramId: PROCESS_PARAM_APPLICANT });
-                    if (processValueId(data.currentValue) !== String(PROCESS_APPLICANT_SUBSCRIBER)) {
+                    if (!applicantVal) throw new Error(applicantRead.error || ('заявитель «' + SEND_CREDS_APPLICANT_OPTION + '» не сохранился'));
+                    if (processValueId(applicantVal.currentValue) !== String(PROCESS_APPLICANT_SUBSCRIBER)) {
                         throw new Error('заявитель «' + SEND_CREDS_APPLICANT_OPTION + '» не сохранился');
                     }
                 }
@@ -10165,8 +10188,7 @@
                 }
                 const parts = credsResultParts(res.message);
                 say('is-ok', 'Отправлено');
-                setRows([{ key: 'Почта', value: res.to || to, mono: true, state: 'ok' }]
-                    .concat(parts.extra ? [{ key: 'ERP', value: parts.extra }] : []));
+                setRows(parts.extra ? [{ key: 'ERP', value: parts.extra }] : []);
                 showLink('');
                 busy = false;
                 lock(false);
@@ -10209,7 +10231,8 @@
             const parts = credsResultParts(res.message);
             say('is-ok', 'Отправлено');
             const rows = [];
-            rows.push({ key: 'Почта', value: to || 'E-mail договора', mono: true });
+            // Получатель уже виден в форме выше («Получатель …»), поэтому
+            // в результате его не повторяем — только то, что сделала ERP.
             if (parts.summary) rows.push({ key: 'Содержимое', value: parts.summary });
             if (parts.mail) {
                 rows.push({ key: 'Письмо', value: parts.mail, mono: parts.mail.indexOf('@') >= 0, state: 'ok' });
