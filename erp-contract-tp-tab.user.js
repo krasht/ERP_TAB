@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.106
+// @version      0.72.107
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.106';
+    const SELF_VERSION = '0.72.107';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -1873,7 +1873,28 @@
                     message: (created && created.message) || 'обращение не создано',
                 };
             }
+            return this.fillLoginData(id, scope, contractId);
+        },
 
+        /**
+         * Дозаполнить и закрыть уже созданное обращение «Отправка данных для
+         * входа». Отдельный метод нужен для обращений, которые остались
+         * недозаполненными из-за сбоя: консоль и кнопка «Дозаполнить» в
+         * блоке письма вызывают его по ID, ничего не создавая заново.
+         * contractIdArg — ID договора; если он не передан, договор берётся
+         * из уже заполненного поля обращения. Без того и другого метод не
+         * угадывает договор по открытой странице: на /user/process.do?id=…
+         * это был бы ID самого обращения.
+         */
+        async fillLoginData(processId, scopeArg, contractIdArg) {
+            const id = String(processId || '').trim();
+            const scope = String(scopeArg || '').trim();
+            if (!id) {
+                return { ok: false, id: '', closed: false, field: '', message: 'Не указан ID обращения' };
+            }
+            if (SEND_CREDS_OPTIONS.indexOf(scope) < 0) {
+                return { ok: false, id, closed: false, field: '', message: 'Недопустимый вариант отправки данных для входа' };
+            }
             let field = SEND_CREDS_THEME_FIELD;
             try {
                 let doc = await loadProcessForm(id);
@@ -1895,9 +1916,39 @@
                 }
 
                 field = SEND_CREDS_CONTRACT_FIELD;
-                const contractNo = String(this.contractNumber(contractId) || '').trim() || contractId;
-                const contractValues = [contractNo, contractId];
-                data = await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, { processId: id });
+                let contractId = String(contractIdArg || '').trim();
+                if (/^UIID/i.test(contractId)) contractId = '';
+                let contractNo = '';
+                let contractValues = [];
+                let contractField = null;
+                if (contractId) {
+                    contractNo = String(this.contractNumber(contractId) || '').trim() || contractId;
+                    contractValues = [contractNo, contractId];
+                } else {
+                    // У уже созданного обращения договор мог остаться
+                    // незаполненным (старый сбой на теме). Берём договор из
+                    // самого поля, чтобы не подставить договор другой
+                    // открытой карточки.
+                    try {
+                        contractField = await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, {
+                            processId: id,
+                            match: function (d) { return processContractExistingValues(d).length > 0; },
+                        });
+                    } catch (e) {
+                        contractField = null;
+                    }
+                    if (contractField) {
+                        contractValues = processContractExistingValues(contractField);
+                        contractNo = String(contractValues[0] || '');
+                    }
+                }
+                if (!contractValues.length) {
+                    throw new Error('в обращении не заполнен договор — передайте его ID третьим аргументом fillLoginData');
+                }
+                data = contractField || await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, {
+                    processId: id,
+                    match: function (d) { return processContractFieldMatches(d, contractValues); },
+                });
                 if (data.kind !== 'list' && data.kind !== 'text') throw new Error('поле не поддерживает заполнение');
                 if (!processContractFieldContains(data, contractValues)) {
                     if (data.kind === 'list') {
@@ -1909,7 +1960,10 @@
                     }
                     if (!saved || !saved.ok) throw new Error('ERP не сохранила значение: ' + ((saved && saved.message) || 'нет ответа'));
                     doc = await loadProcessForm(id);
-                    data = await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, { processId: id });
+                    data = await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, {
+                        processId: id,
+                        match: function (d) { return processContractFieldMatches(d, contractValues); },
+                    });
                     if (!processContractFieldContains(data, contractValues)) throw new Error('значение «' + contractNo + '» не подтвердилось после сохранения');
                 }
 
@@ -1940,7 +1994,10 @@
                 }
 
                 field = SEND_CREDS_LABEL;
-                data = await findProcessField(doc, SEND_CREDS_LABEL, { processId: id });
+                data = await findProcessField(doc, SEND_CREDS_LABEL, {
+                    processId: id,
+                    match: function (d) { return processHasOption(d, scope); },
+                });
                 target = findOption(data, scope);
                 if (!target || processIsUnsetOption(target)) throw new Error('вариант «' + scope + '» не найден');
                 if (!processFieldMatchesOption(data, target)) {
@@ -1956,7 +2013,10 @@
                             continue;
                         }
                         doc = await loadProcessForm(id);
-                        data = await findProcessField(doc, SEND_CREDS_LABEL, { processId: id });
+                        data = await findProcessField(doc, SEND_CREDS_LABEL, {
+                            processId: id,
+                            match: function (d) { return processHasOption(d, scope); },
+                        });
                         target = findOption(data, scope);
                         if (target && processFieldMatchesOption(data, target)) {
                             confirmed = true;
@@ -1990,7 +2050,10 @@
                 if (!target || !processFieldMatchesOption(data, target)) throw new Error('тема «' + SEND_CREDS_THEME_OPTION + '» не сохранилась');
 
                 field = SEND_CREDS_CONTRACT_FIELD;
-                data = await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, { processId: id });
+                data = await findProcessField(doc, SEND_CREDS_CONTRACT_FIELD, {
+                    processId: id,
+                    match: function (d) { return processContractFieldMatches(d, contractValues); },
+                });
                 if (!processContractFieldContains(data, contractValues)) throw new Error('договор ' + contractNo + ' не сохранился');
 
                 field = SEND_CREDS_REASON_FIELD;
@@ -1999,7 +2062,10 @@
                 if (!target || !processFieldMatchesOption(data, target)) throw new Error('причина «' + SEND_CREDS_REASON_OPTION + '» не сохранилась');
 
                 field = SEND_CREDS_LABEL;
-                data = await findProcessField(doc, SEND_CREDS_LABEL, { processId: id });
+                data = await findProcessField(doc, SEND_CREDS_LABEL, {
+                    processId: id,
+                    match: function (d) { return processHasOption(d, scope); },
+                });
                 target = findOption(data, scope);
                 if (!target || !processFieldMatchesOption(data, target)) throw new Error('вариант «' + scope + '» не сохранился');
 
@@ -4162,6 +4228,56 @@
         return false;
     }
 
+    /**
+     * Значения уже выбранного договора в поле обращения. Нужны, когда
+     * дозаполняем существующее обращение без явного ID договора: поле
+     * само подсказывает, к какому договору относится обращение. Пустой
+     * или невыбранный список даёт [], чтобы вызывающий код не принял
+     * «—» за договор.
+     */
+    function processContractExistingValues(field) {
+        if (!field) return [];
+        const out = [];
+        const push = function (raw) {
+            const v = String(raw == null ? '' : raw).trim();
+            if (v && out.indexOf(v) < 0) out.push(v);
+        };
+        if (field.kind === 'list') {
+            const selected = processFieldSelectedOption(field);
+            if (!selected || processIsUnsetOption(selected)) return [];
+            push(selected.text);
+            push(selected.value);
+            push(processValueId(selected.value));
+            return out;
+        }
+        if (field.kind === 'text') {
+            push(field.currentValue);
+            return out;
+        }
+        return out;
+    }
+
+    /**
+     * Кандидат на поле договора среди параметров строки «Договор».
+     *
+     * Сверять только выбранное значение нельзя: у только что созданного
+     * обращения поле может быть пустым, и тогда ни один кандидат не подошёл
+     * бы — скрипт бросал бы «поле не найдено» до попытки заполнить. Поэтому
+     * список узнаём и по его вариантам, а пустое текстовое поле — по типу.
+     */
+    function processContractFieldMatches(field, candidates) {
+        if (!field) return false;
+        if (processContractFieldContains(field, candidates)) return true;
+        if (field.kind === 'text') return true;
+        if (field.kind === 'list') {
+            const options = field.options || [];
+            for (let i = 0; i < options.length; i++) {
+                if (processContractOptionMatches(options[i], candidates)) return true;
+            }
+        }
+        return false;
+    }
+
     function processFieldSelectedOption(field) {
         if (!field || field.kind !== 'list') return null;
         const options = field.options || [];
@@ -4188,6 +4304,16 @@
         if (!hits.length) return null;
         if (hits.length > 1) throw new Error('вариант «' + label + '» найден несколько раз');
         return hits[0];
+    }
+
+    /** Есть ли в поле вариант с такой подписью; не бросает исключений. */
+    function processHasOption(field, label) {
+        const key = processLabelKey(label);
+        const options = (field && field.options) || [];
+        for (let i = 0; i < options.length; i++) {
+            if (processLabelKey(options[i].text) === key) return true;
+        }
+        return false;
     }
 
     function findReasonOption(field) {
@@ -4309,36 +4435,48 @@
         return parseHtml(html);
     }
 
-    function processRowParamId(row) {
-        const forms = Array.from(row.querySelectorAll('form')).filter((form) => {
-            return form.closest('tr') === row;
-        });
+    /**
+     * Все параметры строки обращения.
+     *
+     * Раньше функция возвращала ровно один параметр и бросала исключение,
+     * если в строке несколько form с paramId. ERP рядом с формой поля держит
+     * мини-формы кнопок, поэтому таких строк много, и исключение роняло поиск
+     * любого поля ещё до сравнения с ожидаемым paramId. Теперь строки с
+     * несколькими параметрами не ошибка: нужный выбирает вызывающий код.
+     */
+    function processRowParams(row) {
         const withParam = [];
-        forms.forEach((form) => {
-            const inp = form.querySelector('input[name="paramId"]');
-            if (inp) {
-                withParam.push({
-                    form,
-                    paramId: String(inp.getAttribute('value') || inp.value || '').trim(),
-                });
-            }
+        const seenParams = {};
+        const inputs = Array.from(row.querySelectorAll('input[name="paramId"]'));
+        inputs.forEach((inp) => {
+            const form = inp.closest ? inp.closest('form') : (inp.form || null);
+            const ownerRow = form && form.closest ? form.closest('tr') : (inp.closest ? inp.closest('tr') : null);
+            // Вложенная таблица: её параметры относятся к своей строке.
+            if (ownerRow && ownerRow !== row) return;
+            const paramId = String(inp.getAttribute('value') || inp.value || '').trim();
+            if (!paramId) return;
+            const t = form
+                ? form.querySelector('input[name="tableId"]')
+                : row.querySelector('input[name="tableId"]');
+            const tableId = t ? String(t.getAttribute('value') || t.value || '').trim() : '';
+            const key = paramId + '|' + tableId;
+            if (seenParams[key]) return;
+            seenParams[key] = true;
+            withParam.push({ form: form || null, paramId, tableId });
         });
-        if (withParam.length > 1) throw new Error('в строке поля несколько параметров');
-        if (withParam.length === 1) {
-            const t = withParam[0].form.querySelector('input[name="tableId"]');
-            return {
-                form: withParam[0].form,
-                paramId: withParam[0].paramId,
-                tableId: t ? String(t.getAttribute('value') || t.value || '').trim() : '',
-            };
-        }
+        if (withParam.length) return withParam;
         const cells = Array.from(row.children).filter((el) => el.tagName === 'TD' || el.tagName === 'TH');
         const first = cells[0];
         const title = first ? String(first.getAttribute('title') || '') : '';
         const m = title.match(/(?:^|[^A-Za-z])ID\s*:\s*(\d+)/i);
-        return { form: null, paramId: m ? m[1] : '', tableId: '' };
+        return m ? [{ form: null, paramId: m[1], tableId: '' }] : [];
     }
 
+    /**
+     * Список строк с параметром известной подписи. Для строки с несколькими
+     * параметрами возвращает каждый параметр отдельным кандидатом; если у
+     * ячейки есть title с ID, этот ID ставится первым.
+     */
     function processFindRows(doc, label, paramId) {
         if (!doc) return [];
         const labelKey = paramId ? '' : processLabelKey(label);
@@ -4348,18 +4486,75 @@
             const cells = Array.from(row.children).filter((el) => el.tagName === 'TD' || el.tagName === 'TH');
             const first = cells[0];
             if (!first) return;
-            const info = processRowParamId(row);
-            if (!info.paramId) return;
-            if (paramId) {
-                if (String(info.paramId) !== String(paramId)) return;
-            } else if (processLabelKey(first.textContent) !== labelKey) {
-                return;
+            if (!paramId && processLabelKey(first.textContent) !== labelKey) return;
+            const params = processRowParams(row);
+            if (!params.length) return;
+            let ordered = params;
+            if (!paramId && params.length > 1) {
+                const title = String(first.getAttribute('title') || '');
+                const m = title.match(/(?:^|[^A-Za-z])ID\s*:\s*(\d+)/i);
+                const titleId = m ? m[1] : '';
+                if (titleId) {
+                    ordered = params.filter((info) => String(info.paramId) === titleId);
+                    if (!ordered.length) ordered = params;
+                }
             }
-            found.push({
-                row, first, form: info.form, paramId: info.paramId, tableId: info.tableId,
+            ordered.forEach((info) => {
+                if (!info.paramId) return;
+                if (paramId && String(info.paramId) !== String(paramId)) return;
+                found.push({
+                    row, first, form: info.form, paramId: info.paramId, tableId: info.tableId,
+                });
             });
         });
         return found;
+    }
+
+    /**
+     * Строки с параметром по его ID без привязки к подписи. Нужно для полей,
+     * у которых подпись в ERP меняется, и для строк с несколькими формами.
+     */
+    function processRowsForParam(doc, paramId, label) {
+        if (!doc) return [];
+        const pid = String(paramId || '').trim();
+        if (!pid) return [];
+        const all = [];
+        const inputs = Array.from(doc.querySelectorAll('input[name="paramId"]'));
+        inputs.forEach((inp) => {
+            const value = String(inp.getAttribute('value') || inp.value || '').trim();
+            if (value !== pid) return;
+            const form = inp.closest ? inp.closest('form') : (inp.form || null);
+            const row = (form && form.closest ? form.closest('tr') : null)
+                || (inp.closest ? inp.closest('tr') : null);
+            const cells = row ? Array.from(row.children).filter((el) => el.tagName === 'TD' || el.tagName === 'TH') : [];
+            const first = cells[0] || null;
+            const t = form
+                ? form.querySelector('input[name="tableId"]')
+                : (row ? row.querySelector('input[name="tableId"]') : null);
+            all.push({
+                row, first, form,
+                paramId: pid,
+                tableId: t ? String(t.getAttribute('value') || t.value || '').trim() : '',
+            });
+        });
+        const labelKey = processLabelKey(label || '');
+        if (labelKey) {
+            const byLabel = all.filter((item) => item.first && processLabelKey(item.first.textContent) === labelKey);
+            if (byLabel.length) return processUniqueParams(byLabel);
+        }
+        return processUniqueParams(all);
+    }
+
+    function processUniqueParams(list) {
+        const seen = {};
+        const out = [];
+        (list || []).forEach((item) => {
+            const key = String(item.paramId || '') + '|' + String(item.tableId || '');
+            if (seen[key]) return;
+            seen[key] = true;
+            out.push(item);
+        });
+        return out;
     }
 
     function processHasParam(doc, paramId) {
@@ -4367,8 +4562,10 @@
         if (!doc || !pid) return false;
         const rows = Array.from(doc.querySelectorAll('tr'));
         for (let i = 0; i < rows.length; i++) {
-            const info = processRowParamId(rows[i]);
-            if (info.paramId && String(info.paramId) === pid) return true;
+            const params = processRowParams(rows[i]);
+            for (let j = 0; j < params.length; j++) {
+                if (params[j].paramId && String(params[j].paramId) === pid) return true;
+            }
         }
         return false;
     }
@@ -4418,36 +4615,71 @@
         const o = opts || {};
         const processId = String(o.processId || '').trim();
         const knownParamId = String(o.paramId || '').trim();
+        const match = typeof o.match === 'function' ? o.match : null;
         if (!doc) throw new Error('форма обращения не загружена');
-        let rows = processFindRows(doc, label, knownParamId);
+        // При известном paramId идём по input[name="paramId"], а не по
+        // строкам: у ERP бывают строки с несколькими формами и поля без
+        // подписи. Подпись нужна только для выбора tableId и как запасной
+        // путь, когда параметр в форме не нашёлся.
+        let rows = knownParamId
+            ? processRowsForParam(doc, knownParamId, label)
+            : processFindRows(doc, label, '');
         if (knownParamId && !rows.length) rows = processFindRows(doc, label, '');
-        if (rows.length > 1) throw new Error('поле «' + label + '» найдено несколько раз');
-        const found = rows[0] || null;
-        if (knownParamId && found && found.paramId && found.paramId !== knownParamId) {
+        rows = processUniqueParams(rows);
+        if (rows.length > 1 && !match) throw new Error('поле «' + label + '» найдено несколько раз');
+        if (knownParamId && rows.length && rows[0].paramId && rows[0].paramId !== knownParamId) {
             throw new Error('поле «' + label + '» привязано к другому параметру');
         }
-        const paramId = knownParamId || (found ? found.paramId : '');
-        if (!paramId) throw new Error('не удалось определить параметр поля «' + label + '»');
+        if (!rows.length && !knownParamId) {
+            throw new Error('не удалось определить параметр поля «' + label + '»');
+        }
         if (!processId) throw new Error('не указан ID обращения');
-        const tableId = (found && found.tableId) || processCommonTableId(doc);
-        const html = await fetchProcessParam(processId, paramId, tableId);
-        const paramDoc = parseHtml(html);
-        const root = paramDoc.querySelector('form') || paramDoc;
-        const parsed = processReadOptions(root);
-        if (parsed.kind === 'none') throw new Error('поле «' + label + '» не поддерживает заполнение');
-        const currentValue = parsed.kind === 'list'
-            ? processFieldCurrentValue(root, parsed.options, '')
-            : parsed.currentValue;
-        return {
-            label,
-            paramId,
-            tableId,
-            kind: parsed.kind,
-            options: parsed.options,
-            currentValue,
-            root,
-            row: found ? found.row : null,
-        };
+        // Без кандидатов остаётся один путь: параметр с известным ID.
+        const list = rows.length ? rows : [{ form: null, paramId: '', tableId: '', row: null }];
+        let lastError = '';
+        for (let i = 0; i < list.length; i++) {
+            const found = list[i];
+            const paramId = knownParamId || (found ? found.paramId : '');
+            if (!paramId) {
+                lastError = 'не удалось определить параметр поля «' + label + '»';
+                continue;
+            }
+            const tableId = (found && found.tableId) || processCommonTableId(doc);
+            const html = await fetchProcessParam(processId, paramId, tableId);
+            const paramDoc = parseHtml(html);
+            const root = paramDoc.querySelector('form') || paramDoc;
+            const parsed = processReadOptions(root);
+            if (parsed.kind === 'none') {
+                lastError = 'поле «' + label + '» не поддерживает заполнение';
+                if (!match) throw new Error(lastError);
+                continue;
+            }
+            const currentValue = parsed.kind === 'list'
+                ? processFieldCurrentValue(root, parsed.options, '')
+                : parsed.currentValue;
+            const data = {
+                label,
+                paramId,
+                tableId,
+                kind: parsed.kind,
+                options: parsed.options,
+                currentValue,
+                root,
+                row: found ? found.row : null,
+            };
+            if (!match) return data;
+            try {
+                if (match(data)) return data;
+                lastError = 'параметр ' + paramId + ' не подходит';
+            } catch (e) {
+                lastError = (e && e.message) || String(e);
+            }
+        }
+        if (match) {
+            throw new Error('поле «' + label + '» не найдено'
+                + (lastError ? ': ' + lastError : ''));
+        }
+        throw new Error(lastError || ('поле «' + label + '» не найдено'));
     }
 
     /**
@@ -5393,6 +5625,16 @@
         .tp-mail-link:empty { display: none; }
         .tp-mail-link a { color: var(--tp-blue); text-decoration: none; }
         .tp-mail-link a:hover { text-decoration: underline; }
+        .tp-mail-link .tp-mail-retry {
+            margin-left: 10px;
+            padding: 0;
+            border: 0;
+            background: none;
+            color: var(--tp-blue);
+            font: inherit;
+            cursor: pointer;
+        }
+        .tp-mail-link .tp-mail-retry:hover { text-decoration: underline; }
 
         /* ---- примечания */
         .tp-memo-actions { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
@@ -9477,7 +9719,7 @@
             msg.className = 'tp-msg tp-mail-msg ' + cls;
             msg.textContent = text;
         };
-        const showLink = (pid) => {
+        const showLink = (pid, retry) => {
             if (!linkBox) return;
             linkBox.textContent = '';
             if (!pid) return;
@@ -9496,6 +9738,57 @@
                 }
             });
             linkBox.appendChild(a);
+            if (!retry) return;
+            // Обращение уже создано, но не заполнено или не закрыто:
+            // дозаполняем его по ID, не создавая второе. Вариант берём из
+            // формы — оператор мог поменять его после первой попытки.
+            const retryBtn = document.createElement('button');
+            retryBtn.type = 'button';
+            retryBtn.className = 'tp-mail-retry';
+            retryBtn.textContent = 'Дозаполнить и закрыть';
+            retryBtn.addEventListener('click', async () => {
+                if (busy) return;
+                const sc = scopeEl ? String(scopeEl.value || '') : '';
+                if (SEND_CREDS_OPTIONS.indexOf(sc) < 0) {
+                    say('is-bad', 'Выберите вариант отправки данных для входа');
+                    return;
+                }
+                busy = true;
+                lock(true);
+                say('', 'Дозаполняю обращение #' + pid + '…');
+                let r = null;
+                try {
+                    // Договор берём из карточки, в которой открыт блок:
+                    // на странице обращения ID из адреса — это ID обращения,
+                    // а не договора.
+                    const cidForRetry = String((panel._tpMail && panel._tpMail.cid)
+                        || panel.dataset.contractId || '');
+                    r = await ERP.fillLoginData(pid, sc, cidForRetry);
+                } catch (e) {
+                    r = { ok: false, id: pid, closed: false, field: '', message: (e && e.message) || String(e) };
+                }
+                const rp = r && r.id ? String(r.id) : pid;
+                if (!r || !r.ok) {
+                    if (r && r.field) {
+                        say('is-bad', 'Обращение #' + rp + ' не дозаполнено: поле „' + r.field + '“ — '
+                            + (r.message || 'причина неизвестна') + '.');
+                    } else {
+                        say('is-bad', 'Обращение #' + rp + ' не закрыто: '
+                            + ((r && r.message) || 'причина неизвестна') + '.');
+                    }
+                    showLink(rp, true);
+                    busy = false;
+                    lock(false);
+                    return;
+                }
+                const detail = r.message ? ' Ответ ERP: ' + r.message : '';
+                say('is-ok', 'Обращение #' + rp + ' заполнено и закрыто. ERP отправила письмо на '
+                    + (to || 'E-mail договора') + ' и push абоненту по варианту «' + sc + '».' + detail);
+                showLink(rp);
+                busy = false;
+                lock(false);
+            });
+            linkBox.appendChild(retryBtn);
         };
 
         const info = panel._tpMail || {};
@@ -9621,12 +9914,16 @@
                             + (res.message || 'причина неизвестна') + '. Обращение оставлено открытым.');
                     }
                     showLink(pid);
+                    busy = false;
+                    lock(false);
                     return;
                 }
                 const detail = res.message ? ' Ответ ERP: ' + res.message : '';
                 say('is-ok', 'Письмо отправлено на ' + (res.to || to) + '. Обращение #' + pid
                     + ' создано и закрыто.' + detail);
                 showLink(pid);
+                busy = false;
+                lock(false);
                 return;
             }
 
@@ -9646,18 +9943,22 @@
                 }
                 if (res.field) {
                     say('is-bad', 'Обращение #' + pid + ' создано, но не заполнено: поле „' + res.field + '“ — '
-                        + (res.message || 'причина неизвестна') + '. Откройте обращение и заполните вручную.');
+                        + (res.message || 'причина неизвестна') + '. Нажмите «Дозаполнить и закрыть» или заполните вручную.');
                 } else {
                     say('is-bad', 'Обращение #' + pid + ' заполнено, но не закрыто: '
-                        + (res.message || 'причина неизвестна') + '. Откройте и закройте вручную.');
+                        + (res.message || 'причина неизвестна') + '. Нажмите «Дозаполнить и закрыть» или закройте вручную.');
                 }
-                showLink(pid);
+                showLink(pid, true);
+                busy = false;
+                lock(false);
                 return;
             }
             const detail = res.message ? ' Ответ ERP: ' + res.message : '';
             say('is-ok', 'Обращение #' + pid + ' создано и закрыто. ERP отправила письмо на '
                 + (to || 'E-mail договора') + ' и push абоненту по варианту «' + scope + '».' + detail);
             showLink(pid);
+            busy = false;
+            lock(false);
         });
     }
 
