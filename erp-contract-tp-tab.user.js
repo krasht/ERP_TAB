@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.112
+// @version      0.72.113
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.112';
+    const SELF_VERSION = '0.72.113';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -13643,6 +13643,24 @@
                 $btn.data('busy', true).addClass('is-busy');
 
                 const el = document.getElementById(panel.id);
+                // Кнопка «Обновить» должна давать ровно тот же результат, что
+                // полная перезагрузка страницы: свежие данные ВСЕХ блоков.
+                // Без сброса кэша перерисовка брала ответы из NET.cache
+                // (TTL до 30 с, у тяжёлых ручек — минуты), и оператор видел
+                // те же цифры, что и до нажатия. Раньше netDrop() здесь не
+                // вызывался вообще — кнопка только пересобирала разметку.
+                netDrop();
+                // Однократные кэши блоков (erpOnce) живут на панели, а не в
+                // NET: их сбрасывает applyContent, но и здесь не помешает —
+                // часть обработчиков успевает прочитать их до перерисовки.
+                if (el) {
+                    el._tpOnce = null;
+                    el._tpPwdCache = null;
+                    el._tpLogCache = null;
+                    el._tpErrHtml = null;
+                    el._tpSvcAddrs = null;
+                    el._tpParams = null;
+                }
                 // Перерисовка создаст новые таймеры — старый гасим, иначе два опроса
                 stopAutoRefresh(el);
                 const sess = el && el.querySelector('.tp-sessions');
