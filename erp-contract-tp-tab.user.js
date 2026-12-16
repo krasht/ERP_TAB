@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.105
+// @version      0.72.106
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.105';
+    const SELF_VERSION = '0.72.106';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -152,15 +152,17 @@
     const DEFAULT_COMMENT = 'Доверительный платёж';
 
     /*
-     * Отправка данных для входа.
+     * «Отправка на почту и пуш».
      *
-     * Отдельной «почтовой» ручки у скрипта больше нет: письмо и push-уведомление
-     * отправляет ERP сама — при закрытии обращения типа 28, по значению поля
-     * «Отправить данные для входа». Поэтому скрипт создаёт обращение, заполняет
-     * тему, договор, причину и вариант отправки, после чего сразу закрывает его.
-     *
-     * Получателя, отправителя и текст письма оператор не задаёт: это параметры
-     * обращения в ERP, а не письма в нашем интерфейсе.
+     * В блоке два режима:
+     *   • «Данные для входа» — письмо и push-уведомление отправляет ERP сама
+     *     при закрытии обращения типа 28, по значению поля «Отправить данные
+     *     для входа». Скрипт создаёт обращение, заполняет тему, договор,
+     *     причину и вариант отправки, после чего сразу закрывает его.
+     *     Получателя, отправителя и текст письма оператор не задаёт.
+     *   • «Произвольный текст» — письмо уходит сообщением процесса
+     *     (/user/message.do) с фиксированного адреса support@. Получатель
+     *     берётся только из E-mail договора, push в этом режиме не шлётся.
      */
 
     /** Обращение «Контактный центр / Обращение абонента АО и ТП» — ID типа в этой базе. */
@@ -233,6 +235,21 @@
     const SEND_CREDS_CONTRACT_FIELD = 'Договор';
     const SEND_CREDS_APPLICANT_FIELD = 'Заявитель';
     const SEND_CREDS_APPLICANT_OPTION = 'Абонент';
+
+    /*
+     * Произвольный текст письма.
+     *
+     * Отправитель задаётся ID типа сообщения процесса — по нему ERP сама
+     * подставляет адрес; в интерфейсе показываем этот адрес. Получатель не
+     * редактируется: только E-mail из договора, поэтому проверка адреса
+     * обязательна до создания процесса.
+     */
+    const MAIL_KIND_CREDS = 'creds';
+    const MAIL_KIND_CUSTOM = 'custom';
+    const MAIL_SUPPORT_SENDER_ID = '2';
+    const MAIL_SUPPORT_SENDER_EMAIL = 'support@avanta-telecom.ru';
+    const MAIL_CUSTOM_SUBJECT_PREFIX = 'Сообщение по договору ';
+    const MAIL_CUSTOM_MAX_LEN = 5000;
 
     /**
      * Сумма строк состава тарифа, за которые биллинг НЕ начисляет.
@@ -929,6 +946,20 @@
         // обращение оставалось открытым, а оператор видел «Готово».
         const err = plain.match(/(Ошибка|Exception|не найден|нельзя|недопустим|невозможен|запрещено)[^.]{0,150}/i);
         return { ok: !err, message: err ? err[0] : plain.slice(0, 200) };
+    };
+
+    /**
+     * Текст ответа ERP, который стоит показать оператору.
+     *
+     * Успешный вызов часто отвечает просто «ok» — это не результат
+     * отправки, и в сообщении «Ответ ERP: ok» только мешает. А вот
+     * «Пуш — не отправлен: …» или «Письмо отправлено на …» сохраняем.
+     */
+    const erpNote = (text) => {
+        const t = String(text == null ? '' : text).trim();
+        if (!t) return '';
+        if (/^(ok|okay|success|successfully|done|готово|сохранено|успешно)$/i.test(t)) return '';
+        return t;
     };
 
     const todayRu = () => {
@@ -1988,10 +2019,148 @@
                         message: (closed && closed.message) || 'обращение не закрылось',
                     };
                 }
-                return { ok: true, id, closed: true, field: '', message: '', requestId: id, text: scope };
+                // Текст ответа ERP на закрытие передаём наверх: если ERP
+                // сообщает, куда ушло письмо или почему push не отправлен,
+                // оператор увидит это в блоке, а не только в обращении.
+                return {
+                    ok: true, id, closed: true, field: '',
+                    message: erpNote(closed && closed.message),
+                    requestId: id, text: scope,
+                };
             } catch (e) {
                 return {
                     ok: false, id, closed: false, field,
+                    message: (e && e.message) || String(e),
+                };
+            }
+        },
+
+        /**
+         * Сообщение процесса — письмо абоненту.
+         *
+         * ERP: /user/message.do, method=processMessageCreateUpdate. Письмо
+         * привязано к обращению, поэтому сначала создаётся процесс. typeId —
+         * это ID отправителя из справочника типов сообщений: '2' —
+         * support@avanta-telecom.ru. Адрес получателя (to) ERP не проверяет,
+         * поэтому его проверяет вызывающий код.
+         */
+        async sendProcessMessage(processId, opts) {
+            const pid = processId || '';
+            if (!pid) return { ok: false, message: 'нет ID процесса' };
+            const o = opts || {};
+            const body = new URLSearchParams({
+                method: 'processMessageCreateUpdate',
+                processId: String(pid),
+                id: '',
+                areaId: 'process-message-add',
+                checkEmptySubject: '1',
+                to: String(o.to || ''),
+                toCc: String(o.toCc || ''),
+                updateTags: '1',
+                tagId: '0',
+                data: '',
+                subject: String(o.subject || ''),
+                text: String(o.text || ''),
+                addFileId: '',
+                typeId: String(o.typeId || MAIL_SUPPORT_SENDER_ID),
+            });
+            const res = await fetch('/user/message.do', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body,
+            });
+            const text = await res.text();
+            const verdict = jsonVerdict(text);
+            if (!res.ok && verdict.ok) {
+                const plain = String(text).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+                return { ok: false, message: plain.slice(0, 200) || ('ERP вернула HTTP ' + res.status) };
+            }
+            return verdict;
+        },
+
+        /**
+         * Произвольный текст абоненту с фиксированного адреса support@.
+         *
+         * Получатель — только E-mail из договора (его передаёт интерфейс),
+         * отправитель фиксирован. Сценарий: создать обращение, отправить
+         * его сообщением, закрыть. Если письмо уже ушло, а обращение не
+         * закрылось, это отдельный результат sent/closed — оператор должен
+         * видеть, что письмо отправлено и обращение осталось открытым.
+         */
+        async sendCustomMail(cid, opts) {
+            const contractId = cid || '';
+            if (!contractId) {
+                return { ok: false, id: '', step: 'check', sent: false, closed: false, message: 'не указан договор' };
+            }
+            const o = opts || {};
+            const to = String(o.to || '').replace(/^<|>$/g, '').trim();
+            const text = String(o.text == null ? '' : o.text).trim();
+            if (!to) {
+                return { ok: false, id: '', step: 'check', sent: false, closed: false, message: 'в договоре не заполнен E-mail' };
+            }
+            if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+                return { ok: false, id: '', step: 'check', sent: false, closed: false, message: 'E-mail в договоре указан с ошибкой: ' + to };
+            }
+            if (!text) {
+                return { ok: false, id: '', step: 'check', sent: false, closed: false, message: 'впишите текст письма' };
+            }
+            if (text.length > MAIL_CUSTOM_MAX_LEN) {
+                return { ok: false, id: '', step: 'check', sent: false, closed: false, message: 'текст длиннее ' + MAIL_CUSTOM_MAX_LEN + ' символов' };
+            }
+
+            const contractNo = String(this.contractNumber(contractId) || '').trim() || String(contractId);
+            const subject = String(o.subject || '').trim() || (MAIL_CUSTOM_SUBJECT_PREFIX + contractNo);
+            let id = '';
+            let step = 'create';
+            let sentOk = false;
+            try {
+                const created = await this.createProcess(contractId, {
+                    description: 'Отправка сообщения на почту',
+                });
+                if (!created || !created.ok) {
+                    return {
+                        ok: false, id: '', step: 'create', sent: false, closed: false,
+                        message: (created && created.message) || 'причина неизвестна',
+                    };
+                }
+                id = created.id;
+
+                step = 'send';
+                const sent = await this.sendProcessMessage(id, {
+                    typeId: MAIL_SUPPORT_SENDER_ID,
+                    to,
+                    subject,
+                    text,
+                });
+                if (!sent || !sent.ok) {
+                    return {
+                        ok: false, id, step: 'send', sent: false, closed: false,
+                        message: (sent && sent.message) || 'причина неизвестна',
+                    };
+                }
+
+                step = 'close';
+                sentOk = true;
+                const closed = await this.closeProcess(id, 'Сообщение отправлено абоненту');
+                if (!closed || !closed.ok) {
+                    return {
+                        ok: false, id, step: 'close', sent: true, closed: false,
+                        message: (closed && closed.message) || 'обращение не закрылось',
+                    };
+                }
+
+                const sentNote = erpNote(sent && sent.message);
+                const closedNote = erpNote(closed && closed.message);
+                let diagnostic = sentNote;
+                if (closedNote) diagnostic = diagnostic ? diagnostic + ' · ' + closedNote : closedNote;
+                return {
+                    ok: true, id, step: '', sent: true, closed: true,
+                    to, subject, message: diagnostic,
+                };
+            } catch (e) {
+                return {
+                    ok: false, id, step, sent: sentOk, closed: false,
                     message: (e && e.message) || String(e),
                 };
             }
@@ -5199,12 +5368,26 @@
             opacity: .6; cursor: default;
         }
 
-        /* ---- отправка данных для входа
-           Письмо и push отправляет ERP после закрытия обращения; здесь
-           оператор выбирает вариант и запускает создание обращения. */
+        /* ---- отправка на почту и пуш
+           «Данные для входа»: письмо и push отправляет ERP после закрытия
+           обращения. «Произвольный текст»: письмо уходит сообщением
+           процесса с адреса support@ на E-mail договора. */
         .tp-mail-form { display: flex; flex-direction: column; gap: 10px; }
+        .tp-mail-route {
+            display: flex; flex-direction: column; gap: 6px;
+            padding: 8px 10px; border: 1px solid var(--tp-border);
+            border-radius: var(--tp-radius-sm); background: rgba(127,127,127,.06);
+        }
+        .tp-mail-route-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 12px; line-height: 1.45; }
+        .tp-mail-route-row[hidden] { display: none; }
+        .tp-mail-route-label { flex: 0 0 auto; min-width: 82px; color: var(--tp-fg3); }
+        .tp-mail-to, .tp-mail-from { min-width: 0; font-family: var(--tp-font-mono); color: var(--tp-fg); word-break: break-all; }
+        .tp-mail-to.is-empty { font-family: inherit; color: var(--tp-red); }
         .tp-mail-scope { width: 100%; }
+        .tp-mail-scope-wrap[hidden], .tp-mail-custom-wrap[hidden] { display: none; }
+        .tp-mail-custom { width: 100%; min-height: 100px; resize: vertical; }
         .tp-mail-hint { font-size: 11px; line-height: 1.4; color: var(--tp-fg3); }
+        .tp-mail-hint.is-bad { color: var(--tp-red); }
         .tp-mail .tp-msg:empty { display: none; }
         .tp-mail-link { font-size: 12px; }
         .tp-mail-link:empty { display: none; }
@@ -6963,17 +7146,19 @@
         </div>`;
 
         /*
-         * «Отправить на почту» — отправка данных для входа абоненту через
-         * обращение ERP.
+         * «Отправка на почту и пуш» — действия с абонентом через обращение
+         * ERP. «Данные для входа»: письмо и push отправляет ERP при
+         * закрытии обращения (ERP.sendLoginData / closeProcess).
+         * «Произвольный текст»: письмо уходит сообщением процесса с
+         * фиксированного support@ на E-mail договора, push не отправляется
+         * (ERP.sendCustomMail).
          *
          * Стоит сразу под «Оборудованием»: это тоже действие с абонентом,
-         * а не справочные данные. Оператор выбирает только вариант
-         * «Отправить данные для входа», письмо и push ERP отправляет сама
-         * при закрытии обращения (см. ERP.sendLoginData / closeProcess).
+         * а не справочные данные.
          */
         const mailCard = `<div class="tp-card tp-mail tp-lazy" data-lazy="mail">
             <div class="tp-card-title">
-                <span class="tp-dot"></span>Отправить на почту
+                <span class="tp-dot"></span>Отправка на почту и пуш
             </div>
             <div class="tp-lazy-body">${skeleton(2)}</div>
         </div>`;
@@ -9174,32 +9359,78 @@
         });
     }
 
-    /* ------------------------------------------------ отправка доступа на почту */
+    /* ------------------------------------------ отправка на почту и пуш */
+
+    /** E-mail договора: только он может быть получателем. */
+    function mailRecipient(panel) {
+        let raw = '';
+        try {
+            const params = panel && panel._tpParams;
+            if (params && params.fields && params.fields['E-mail'] != null) {
+                raw = String(params.fields['E-mail']);
+            }
+        } catch (e) { /* возьмём адрес из готовой ссылки ниже */ }
+        raw = raw.replace(/^<|>$/g, '').trim();
+        if (!raw) {
+            try {
+                const a = panel && panel.querySelector('a[href^="mailto:"]');
+                if (a) raw = decodeURIComponent(String(a.getAttribute('href') || '').slice(7)).trim();
+            } catch (e) { /* адреса нет */ }
+        }
+        return raw;
+    }
 
     /**
-     * Блок «Отправить на почту».
+     * Блок «Отправка на почту и пуш».
      *
-     * Оператор выбирает только вариант «Отправить данные для входа»; письмо
-     * и push абоненту ERP отправляет сама при закрытии обращения
-     * (см. ERP.sendLoginData).
+     * «Данные для входа» — письмо и push отправляет ERP при закрытии
+     * обращения (см. ERP.sendLoginData). «Произвольный текст» — письмо
+     * сообщением процесса с фиксированного support@ (ERP.sendCustomMail).
+     * Получатель в обоих режимах — только E-mail из договора.
      */
     function renderMail(panel, state) {
+        const to = String((state && state.to) || '');
+        const kind = (state && state.kind) || MAIL_KIND_CREDS;
+        const scope = (state && state.scope) || SEND_CREDS_DEFAULT;
         const opts = SEND_CREDS_OPTIONS.map((v) =>
-            `<option value="${esc(v)}"${v === SEND_CREDS_DEFAULT ? ' selected' : ''}>${esc(v)}</option>`
+            `<option value="${esc(v)}"${v === scope ? ' selected' : ''}>${esc(v)}</option>`
         ).join('');
+        const custom = kind === MAIL_KIND_CUSTOM;
         return `<div class="tp-mail-form">
+            <div class="tp-mail-route">
+                <div class="tp-mail-route-row">
+                    <span class="tp-mail-route-label">Получатель</span>
+                    <span class="tp-mail-to${to ? '' : ' is-empty'}">${to ? esc(to) : 'E-mail в договоре не заполнен'}</span>
+                </div>
+                <div class="tp-mail-route-row tp-mail-sender-row"${custom ? '' : ' hidden'}>
+                    <span class="tp-mail-route-label">Отправитель</span>
+                    <span class="tp-mail-from">${esc(MAIL_SUPPORT_SENDER_EMAIL)}</span>
+                </div>
+            </div>
             <label class="tp-field">
+                <span>Что отправить</span>
+                <select class="tp-mail-kind">
+                    <option value="${MAIL_KIND_CREDS}"${custom ? '' : ' selected'}>Данные для входа (письмо и push)</option>
+                    <option value="${MAIL_KIND_CUSTOM}"${custom ? ' selected' : ''}>Произвольный текст (письмо)</option>
+                </select>
+            </label>
+            <label class="tp-field tp-mail-scope-wrap"${custom ? ' hidden' : ''}>
                 <span>${esc(SEND_CREDS_LABEL)}</span>
                 <select class="tp-mail-scope">${opts}</select>
             </label>
-            <div class="tp-mail-hint">Отправку письма и push выполняет ERP после закрытия обращения</div>
+            <label class="tp-field tp-mail-custom-wrap"${custom ? '' : ' hidden'}>
+                <span>Текст письма</span>
+                <textarea class="tp-mail-custom" rows="5" maxlength="${MAIL_CUSTOM_MAX_LEN}"
+                          placeholder="Впишите, что нужно отправить абоненту">${esc((state && state.text) || '')}</textarea>
+            </label>
+            <div class="tp-mail-hint${custom && !to ? ' is-bad' : ''}"></div>
             <button type="button" class="tp-btn tp-mail-send">Отправить</button>
             <span class="tp-msg tp-mail-msg"></span>
             <span class="tp-mail-link"></span>
         </div>`;
     }
 
-    /** Загрузка блока «Отправить на почту». */
+    /** Загрузка блока «Отправка на почту и пуш». */
     function loadMail(panel, cid) {
         const generation = genOf(panel);
         const id = cid || panel.dataset.contractId;
@@ -9210,7 +9441,13 @@
         if (genOf(panel) !== generation) return null;
         if (!document.contains(panel)) return null;
 
-        const state = { cid: id };
+        const state = {
+            cid: id,
+            kind: MAIL_KIND_CREDS,
+            scope: SEND_CREDS_DEFAULT,
+            text: '',
+            to: mailRecipient(panel),
+        };
         panel._tpMail = state;
 
         fillLazy(panel, 'mail', renderMail(panel, state));
@@ -9218,7 +9455,7 @@
         return state;
     }
 
-    /** Обработчики блока почты: выбор варианта и отправка. */
+    /** Обработчики блока почты: переключение режима и отправка. */
     function mountMail(panel) {
         const card = panel.querySelector('.tp-mail');
         if (!card) return;
@@ -9228,7 +9465,13 @@
 
         const msg = card.querySelector('.tp-mail-msg');
         const linkBox = card.querySelector('.tp-mail-link');
+        const kindEl = card.querySelector('.tp-mail-kind');
         const scopeEl = card.querySelector('.tp-mail-scope');
+        const scopeWrap = card.querySelector('.tp-mail-scope-wrap');
+        const customWrap = card.querySelector('.tp-mail-custom-wrap');
+        const customEl = card.querySelector('.tp-mail-custom');
+        const senderRow = card.querySelector('.tp-mail-sender-row');
+        const hintEl = card.querySelector('.tp-mail-hint');
         const say = (cls, text) => {
             if (!msg) return;
             msg.className = 'tp-msg tp-mail-msg ' + cls;
@@ -9255,28 +9498,137 @@
             linkBox.appendChild(a);
         };
 
+        const info = panel._tpMail || {};
+        const to = String(info.to || '');
+        const toOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to);
+
+        // Форма показывает, что произойдёт в выбранном режиме. В режиме
+        // данных для входа отправителя выбирает ERP, поэтому строку
+        // «Отправитель» показываем только для произвольного текста.
+        const refreshMode = () => {
+            const kind = kindEl ? String(kindEl.value || '') : MAIL_KIND_CREDS;
+            const custom = kind === MAIL_KIND_CUSTOM;
+            if (scopeWrap) scopeWrap.hidden = custom;
+            if (customWrap) customWrap.hidden = !custom;
+            if (senderRow) senderRow.hidden = !custom;
+            if (panel._tpMail) panel._tpMail.kind = kind;
+            if (!hintEl) return;
+            let text = '';
+            let bad = false;
+            if (custom) {
+                if (!to) {
+                    text = 'В договоре не заполнен E-mail — произвольный текст отправить нельзя.';
+                    bad = true;
+                } else if (!toOk) {
+                    text = 'Похоже, E-mail в договоре указан с ошибкой: ' + to;
+                    bad = true;
+                } else {
+                    text = 'Письмо уйдёт на ' + to + ' с адреса ' + MAIL_SUPPORT_SENDER_EMAIL
+                        + '. Push в этом режиме не отправляется.';
+                }
+            } else if (to) {
+                text = 'Письмо на ' + to + ' и push абоненту отправит ERP после закрытия обращения.';
+            } else {
+                text = 'В договоре не заполнен E-mail. Push абоненту отправит ERP; письмо может не уйти — проверьте обращение.';
+            }
+            hintEl.textContent = text;
+            hintEl.className = 'tp-mail-hint' + (bad ? ' is-bad' : '');
+        };
+        if (kindEl) {
+            kindEl.addEventListener('change', () => {
+                refreshMode();
+                if (kindEl.value === MAIL_KIND_CUSTOM && customEl) customEl.focus();
+            });
+        }
+        if (customEl) {
+            customEl.addEventListener('input', () => {
+                if (panel._tpMail) panel._tpMail.text = customEl.value;
+            });
+        }
+        if (scopeEl) {
+            scopeEl.addEventListener('change', () => {
+                if (panel._tpMail) panel._tpMail.scope = String(scopeEl.value || '');
+            });
+        }
+        refreshMode();
+
+        const lock = (on) => {
+            btn.disabled = on;
+            if (kindEl) kindEl.disabled = on;
+            if (scopeEl) scopeEl.disabled = on;
+            if (customEl) customEl.disabled = on;
+        };
+
         let busy = false;
         btn.addEventListener('click', async () => {
             if (busy) return;
-            const info = panel._tpMail;
-            const cid = (info && info.cid) || panel.dataset.contractId;
-            if (!cid || !info) {
+            const current = panel._tpMail;
+            const cid = (current && current.cid) || panel.dataset.contractId;
+            if (!cid || !current) {
                 say('is-bad', 'Не удалось определить договор');
                 btn.disabled = true;
-                if (scopeEl) scopeEl.disabled = true;
+                busy = true;
                 return;
             }
+            const kind = kindEl ? String(kindEl.value || '') : MAIL_KIND_CREDS;
+            const customText = customEl ? String(customEl.value || '') : '';
             const scope = scopeEl ? String(scopeEl.value || '') : '';
-            if (SEND_CREDS_OPTIONS.indexOf(scope) < 0) {
+
+            if (kind === MAIL_KIND_CUSTOM) {
+                if (!to) {
+                    say('is-bad', 'В договоре не заполнен E-mail — произвольный текст отправить нельзя.');
+                    return;
+                }
+                if (!toOk) {
+                    say('is-bad', 'Похоже, E-mail в договоре указан с ошибкой: ' + to);
+                    return;
+                }
+                if (!customText.trim()) {
+                    say('is-bad', 'Впишите текст письма.');
+                    if (customEl) customEl.focus();
+                    return;
+                }
+            } else if (SEND_CREDS_OPTIONS.indexOf(scope) < 0) {
                 say('is-bad', 'Выберите вариант отправки данных для входа');
                 return;
             }
 
             busy = true;
-            btn.disabled = true;
-            if (scopeEl) scopeEl.disabled = true;
+            lock(true);
             showLink('');
-            say('', 'Создаю обращение…');
+            say('', kind === MAIL_KIND_CUSTOM ? 'Отправляю письмо…' : 'Создаю обращение…');
+
+            if (kind === MAIL_KIND_CUSTOM) {
+                let res = null;
+                try {
+                    res = await ERP.sendCustomMail(cid, { to: to, text: customText });
+                } catch (e) {
+                    res = { ok: false, id: '', step: 'send', sent: false, closed: false, message: (e && e.message) || String(e) };
+                }
+                const pid = res && res.id ? String(res.id) : '';
+                if (!res || !res.ok) {
+                    if (!pid) {
+                        say('is-bad', 'Не удалось создать обращение: ' + ((res && res.message) || 'причина неизвестна'));
+                        busy = false;
+                        lock(false);
+                        return;
+                    }
+                    if (res.sent) {
+                        say('is-bad', 'Письмо на ' + to + ' отправлено, но обращение #' + pid + ' не закрылось: '
+                            + (res.message || 'причина неизвестна') + '. Закройте его вручную.');
+                    } else {
+                        say('is-bad', 'Обращение #' + pid + ' создано, но письмо не отправлено: '
+                            + (res.message || 'причина неизвестна') + '. Обращение оставлено открытым.');
+                    }
+                    showLink(pid);
+                    return;
+                }
+                const detail = res.message ? ' Ответ ERP: ' + res.message : '';
+                say('is-ok', 'Письмо отправлено на ' + (res.to || to) + '. Обращение #' + pid
+                    + ' создано и закрыто.' + detail);
+                showLink(pid);
+                return;
+            }
 
             let res = null;
             try {
@@ -9288,9 +9640,8 @@
             if (!res || !res.ok) {
                 if (!pid) {
                     say('is-bad', 'Не удалось создать обращение: ' + ((res && res.message) || 'причина неизвестна'));
-                    btn.disabled = false;
-                    if (scopeEl) scopeEl.disabled = false;
                     busy = false;
+                    lock(false);
                     return;
                 }
                 if (res.field) {
@@ -9303,7 +9654,10 @@
                 showLink(pid);
                 return;
             }
-            say('is-ok', 'Обращение #' + pid + ' создано и закрыто. ERP отправляет данные для входа: ' + scope + '.');
+            const detail = res.message ? ' Ответ ERP: ' + res.message : '';
+            say('is-ok', 'Обращение #' + pid + ' создано и закрыто. ERP отправила письмо на '
+                + (to || 'E-mail договора') + ' и push абоненту по варианту «' + scope + '».' + detail);
+            showLink(pid);
         });
     }
 
@@ -10900,13 +11254,13 @@
             return null;
         });
 
-        // Отправка данных для входа: блок только читает выбор оператора,
-        // а обращение создаёт по кнопке. От данных «Белого IP» не зависит.
+        // Блок «Отправка на почту и пуш»: обращение создаётся по кнопке.
+        // От данных «Белого IP» не зависит.
         try {
             loadMail(panel, id);
         } catch (e) {
             const lost = /Сессия ERP истекла/.test(e && e.message || '');
-            fillLazy(panel, 'mail', lost ? '<div class="tp-err">' + esc(e.message) + '</div>' : '<div class="tp-hint">Не удалось показать блок отправки данных для входа.</div>');
+            fillLazy(panel, 'mail', lost ? '<div class="tp-err">' + esc(e.message) + '</div>' : '<div class="tp-hint">Не удалось показать блок «Отправка на почту и пуш».</div>');
         }
 
         alive('balance', balanceOnce(), (bal) => {
