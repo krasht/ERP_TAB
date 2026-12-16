@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.109
+// @version      0.72.110
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.109';
+    const SELF_VERSION = '0.72.110';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -964,6 +964,43 @@
         if (!t) return '';
         if (/^(ok|okay|success|successfully|done|готово|сохранено|успешно)$/i.test(t)) return '';
         return t;
+    };
+
+    /**
+     * Результат отправки данных для входа в виде отдельных строк.
+     *
+     * ERP на закрытие обращения отвечает одной длинной фразой вида
+     * «Отправлено: … Письмо — на … Пуш — не отправлен: …». Вклеенная в
+     * сообщение блока целиком, она читалась как сплошной абзац, и главное
+     * (куда ушло письмо и ушёл ли пуш) терялось в середине. Разбираем на
+     * части и показываем построчно: «Письмо», «Пуш», «Обращение».
+     *
+     * Возвращает { summary, mail, push, extra } — пустые строки означают,
+     * что ERP про это ничего не сказала.
+     */
+    const credsResultParts = (note) => {
+        const out = { summary: '', mail: '', push: '', extra: '' };
+        const text = String(note == null ? '' : note).replace(/\s+/g, ' ').trim();
+        if (!text) return out;
+
+        // Режем по ключевым словам ответа, а НЕ по точкам: в адресе почты
+        // и в «list.ru» точки есть, и разрез по ним рвал адрес пополам.
+        const clean = (s) => String(s == null ? '' : s)
+            .replace(/^[\s:—–-]+|[\s.,;]+$/g, '')
+            .trim();
+        const mSum = text.match(/Отправлено:\s*([\s\S]*?)(?=\s+Письмо\s*[—–-]|\s+Пуш\s*[—–-]|$)/i);
+        const mMail = text.match(/Письмо\s*[—–-]\s*([\s\S]*?)(?=\s+Пуш\s*[—–-]|$)/i);
+        const mPush = text.match(/Пуш\s*[—–-]\s*([\s\S]*)$/i);
+        out.summary = clean(mSum && mSum[1]);
+        out.mail = clean(mMail && mMail[1]).replace(/^на\s+/i, '');
+        out.push = clean(mPush && mPush[1]);
+        if (!out.mail) {
+            // Ответ без тире — берём адрес как есть, вместе с доменом.
+            const mAddr = text.match(/[^\s@;,]+@[^\s@;,]+/);
+            if (mAddr) out.mail = clean(mAddr[0]);
+        }
+        if (!out.summary && !out.mail && !out.push) out.extra = clean(text);
+        return out;
     };
 
     const todayRu = () => {
@@ -5767,6 +5804,31 @@
         .tp-mail-hint { font-size: 11px; line-height: 1.4; color: var(--tp-fg3); }
         .tp-mail-hint.is-bad { color: var(--tp-red); }
         .tp-mail .tp-msg:empty { display: none; }
+        /* Результат отправки: одна строка статуса и компактные строки
+           «Письмо / Пуш», вместо сплошного абзаца из ответа ERP. */
+        .tp-mail-result {
+            display: flex; flex-direction: column; gap: 5px;
+            padding: 8px 10px; border-radius: var(--tp-radius-sm);
+            background: rgba(127,127,127,.06); border-left: 3px solid var(--tp-border);
+        }
+        .tp-mail-result[hidden] { display: none; }
+        .tp-mail-result.is-ok { border-left-color: var(--tp-green); }
+        .tp-mail-result.is-bad { border-left-color: var(--tp-red); }
+        .tp-mail-result-rows { display: flex; flex-direction: column; gap: 3px; }
+        .tp-mail-result-rows:empty { display: none; }
+        .tp-mail-res-row {
+            display: flex; align-items: flex-start; gap: 8px;
+            font-size: 12px; line-height: 1.4; min-width: 0;
+        }
+        /* Ключ фиксированной ширины, чтобы значения всех строк начинались
+           на одной вертикали: иначе длинная подпись сдвигала свой текст. */
+        .tp-mail-res-key { flex: 0 0 74px; width: 74px; color: var(--tp-fg3); }
+        .tp-mail-res-val { min-width: 0; color: var(--tp-fg); word-break: break-word; }
+        .tp-mail-result-head { display: flex; }
+        .tp-mail-result-head .tp-msg { line-height: 1.4; }
+        .tp-mail-res-val.is-ok { color: var(--tp-ok); }
+        .tp-mail-res-val.is-bad { color: var(--tp-bad); }
+        .tp-mail-res-val.is-mono { font-family: var(--tp-font-mono); }
         .tp-mail-link { font-size: 12px; }
         .tp-mail-link:empty { display: none; }
         .tp-mail-link a { color: var(--tp-blue); text-decoration: none; }
@@ -9813,8 +9875,11 @@
             </label>
             <div class="tp-mail-hint${custom && !to ? ' is-bad' : ''}"></div>
             <button type="button" class="tp-btn tp-mail-send">Отправить</button>
-            <span class="tp-msg tp-mail-msg"></span>
-            <span class="tp-mail-link"></span>
+            <div class="tp-mail-result" hidden>
+                <div class="tp-mail-result-head"><span class="tp-msg tp-mail-msg"></span></div>
+                <div class="tp-mail-result-rows"></div>
+                <div class="tp-mail-link"></div>
+            </div>
         </div>`;
     }
 
@@ -9860,10 +9925,38 @@
         const customEl = card.querySelector('.tp-mail-custom');
         const senderRow = card.querySelector('.tp-mail-sender-row');
         const hintEl = card.querySelector('.tp-mail-hint');
+        const resultBox = card.querySelector('.tp-mail-result');
+        const rowsBox = card.querySelector('.tp-mail-result-rows');
         const say = (cls, text) => {
             if (!msg) return;
             msg.className = 'tp-msg tp-mail-msg ' + cls;
             msg.textContent = text;
+            if (resultBox) {
+                resultBox.hidden = !text;
+                resultBox.className = 'tp-mail-result' + (cls ? ' ' + cls : '');
+            }
+        };
+        // Строки результата: «Письмо — …», «Пуш — …». Собираются в один
+        // компактный список, чтобы ответ ERP читался с первого взгляда.
+        const setRows = (rows) => {
+            if (!rowsBox) return;
+            rowsBox.textContent = '';
+            (rows || []).forEach((r) => {
+                if (!r || !r.value) return;
+                const row = document.createElement('div');
+                row.className = 'tp-mail-res-row';
+                const key = document.createElement('span');
+                key.className = 'tp-mail-res-key';
+                key.textContent = r.key;
+                const val = document.createElement('span');
+                val.className = 'tp-mail-res-val'
+                    + (r.state ? ' is-' + r.state : '')
+                    + (r.mono ? ' is-mono' : '');
+                val.textContent = r.value;
+                row.appendChild(key);
+                row.appendChild(val);
+                rowsBox.appendChild(row);
+            });
         };
         const showLink = (pid, retry) => {
             if (!linkBox) return;
@@ -10047,26 +10140,28 @@
                 const pid = res && res.id ? String(res.id) : '';
                 if (!res || !res.ok) {
                     if (!pid) {
+                        setRows([]);
                         say('is-bad', 'Не удалось создать обращение: ' + ((res && res.message) || 'причина неизвестна'));
                         busy = false;
                         lock(false);
                         return;
                     }
+                    // Обращение уже есть: ID идёт в ссылку, а причина — строкой.
+                    setRows([{ key: 'Причина', value: res.message || 'причина неизвестна', state: 'bad' }]);
                     if (res.sent) {
-                        say('is-bad', 'Письмо на ' + to + ' отправлено, но обращение #' + pid + ' не закрылось: '
-                            + (res.message || 'причина неизвестна') + '. Закройте его вручную.');
+                        say('is-bad', 'Письмо отправлено · обращение #' + pid + ' не закрыто');
                     } else {
-                        say('is-bad', 'Обращение #' + pid + ' создано, но письмо не отправлено: '
-                            + (res.message || 'причина неизвестна') + '. Обращение оставлено открытым.');
+                        say('is-bad', 'Обращение #' + pid + ' создано · письмо не отправлено');
                     }
                     showLink(pid);
                     busy = false;
                     lock(false);
                     return;
                 }
-                const detail = res.message ? ' Ответ ERP: ' + res.message : '';
-                say('is-ok', 'Письмо отправлено на ' + (res.to || to) + '. Обращение #' + pid
-                    + ' создано и закрыто.' + detail);
+                const parts = credsResultParts(res.message);
+                say('is-ok', 'Письмо отправлено · обращение #' + pid + ' закрыто');
+                setRows([{ key: 'Почта', value: res.to || to, mono: true, state: 'ok' }]
+                    .concat(parts.extra ? [{ key: 'ERP', value: parts.extra }] : []));
                 showLink(pid);
                 busy = false;
                 lock(false);
@@ -10082,26 +10177,41 @@
             const pid = res && res.id ? String(res.id) : '';
             if (!res || !res.ok) {
                 if (!pid) {
+                    setRows([]);
                     say('is-bad', 'Не удалось создать обращение: ' + ((res && res.message) || 'причина неизвестна'));
                     busy = false;
                     lock(false);
                     return;
                 }
+                setRows([{ key: 'Причина', value: res.message || 'причина неизвестна', state: 'bad' }]);
                 if (res.field) {
-                    say('is-bad', 'Обращение #' + pid + ' создано, но не заполнено: поле „' + res.field + '“ — '
-                        + (res.message || 'причина неизвестна') + '. Нажмите «Дозаполнить и закрыть» или заполните вручную.');
+                    say('is-bad', 'Обращение #' + pid + ' создано · не заполнено поле „' + res.field + '“');
                 } else {
-                    say('is-bad', 'Обращение #' + pid + ' заполнено, но не закрыто: '
-                        + (res.message || 'причина неизвестна') + '. Нажмите «Дозаполнить и закрыть» или закройте вручную.');
+                    say('is-bad', 'Обращение #' + pid + ' заполнено · не закрыто');
                 }
                 showLink(pid, true);
                 busy = false;
                 lock(false);
                 return;
             }
-            const detail = res.message ? ' Ответ ERP: ' + res.message : '';
-            say('is-ok', 'Обращение #' + pid + ' создано и закрыто. ERP отправила письмо на '
-                + (to || 'E-mail договора') + ' и push абоненту по варианту «' + scope + '».' + detail);
+            // Короткая строка статуса, а подробности (куда ушло письмо, ушёл
+            // ли пуш) — отдельными строками из ответа ERP. Раньше всё это
+            // склеивалось в один абзац, и «Пуш не отправлен» терялся в нём.
+            const parts = credsResultParts(res.message);
+            say('is-ok', 'Обращение #' + pid + ' закрыто · ' + (to || 'E-mail договора')
+                + ' · «' + scope + '»');
+            const rows = [];
+            if (parts.summary) rows.push({ key: 'Отправлено', value: parts.summary });
+            if (parts.mail) {
+                rows.push({ key: 'Письмо', value: parts.mail, mono: parts.mail.indexOf('@') >= 0, state: 'ok' });
+            }
+            if (parts.push) {
+                // «не отправлен» — это предупреждение, а не успех: красный.
+                const bad = /не\s+отправлен|ошибк|отклон/i.test(parts.push);
+                rows.push({ key: 'Пуш', value: parts.push, state: bad ? 'bad' : 'ok' });
+            }
+            if (parts.extra) rows.push({ key: 'ERP', value: parts.extra });
+            setRows(rows);
             showLink(pid);
             busy = false;
             lock(false);
