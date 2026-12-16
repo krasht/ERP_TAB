@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ERP — вкладка «Для ТП» в договоре
 // @namespace    https://sd.org.avanta-telecom.ru/
-// @version      0.72.110
+// @version      0.72.111
 // @description  Вкладка «Для ТП» рядом с «GetOLT» в карточке договора: данные абонента, оборудование, ошибки Radius, баланс/блокировка, тариф, примечания, кнопка «Доверительный платёж» (лимит). Плюс автозаполнение окна повторного входа
 // @author       Vladimir Chugunov
 // @match        https://sd.org.avanta-telecom.ru/user
@@ -28,7 +28,7 @@
     // Единственное место, где поднимается версия: отсюда её берут и защита от
     // повторной загрузки, и проверка обновлений. Раньше строка дублировалась,
     // и версию забывали поднять в одном из двух мест.
-    const SELF_VERSION = '0.72.110';
+    const SELF_VERSION = '0.72.111';
     window.__erpTpTab = { version: SELF_VERSION, destroy: null };
 
     /**
@@ -9964,7 +9964,9 @@
             if (!pid) return;
             const a = document.createElement('a');
             a.href = '/user/process#' + encodeURIComponent(pid);
-            a.textContent = 'Открыть обращение #' + pid;
+            // При сбое номер обращения — единственное, что нужно оператору:
+            // по нему он откроет обращение и дозаполнит вручную.
+            a.textContent = retry ? 'Обращение #' + pid : 'Открыть обращение #' + pid;
             a.addEventListener('click', (ev) => {
                 // $$ объявлен как const и не является свойством window.
                 let api = null;
@@ -10128,7 +10130,10 @@
             busy = true;
             lock(true);
             showLink('');
-            say('', kind === MAIL_KIND_CUSTOM ? 'Отправляю письмо…' : 'Создаю обращение…');
+            // Оператору важен результат отправки, а не внутренние шаги ERP
+            // (создание обращения, заполнение полей, закрытие): они идут
+            // подряд и в одном действии. Поэтому текст один на весь процесс.
+            say('', 'Отправляется…');
 
             if (kind === MAIL_KIND_CUSTOM) {
                 let res = null;
@@ -10159,10 +10164,10 @@
                     return;
                 }
                 const parts = credsResultParts(res.message);
-                say('is-ok', 'Письмо отправлено · обращение #' + pid + ' закрыто');
+                say('is-ok', 'Отправлено');
                 setRows([{ key: 'Почта', value: res.to || to, mono: true, state: 'ok' }]
                     .concat(parts.extra ? [{ key: 'ERP', value: parts.extra }] : []));
-                showLink(pid);
+                showLink('');
                 busy = false;
                 lock(false);
                 return;
@@ -10183,11 +10188,15 @@
                     lock(false);
                     return;
                 }
-                setRows([{ key: 'Причина', value: res.message || 'причина неизвестна', state: 'bad' }]);
                 if (res.field) {
-                    say('is-bad', 'Обращение #' + pid + ' создано · не заполнено поле „' + res.field + '“');
+                    setRows([
+                        { key: 'Поле', value: res.field, state: 'bad' },
+                        { key: 'Причина', value: res.message || 'причина неизвестна', state: 'bad' },
+                    ]);
+                    say('is-bad', 'Не отправлено');
                 } else {
-                    say('is-bad', 'Обращение #' + pid + ' заполнено · не закрыто');
+                    setRows([{ key: 'Причина', value: res.message || 'причина неизвестна', state: 'bad' }]);
+                    say('is-bad', 'Не отправлено · обращение не закрыто');
                 }
                 showLink(pid, true);
                 busy = false;
@@ -10198,10 +10207,10 @@
             // ли пуш) — отдельными строками из ответа ERP. Раньше всё это
             // склеивалось в один абзац, и «Пуш не отправлен» терялся в нём.
             const parts = credsResultParts(res.message);
-            say('is-ok', 'Обращение #' + pid + ' закрыто · ' + (to || 'E-mail договора')
-                + ' · «' + scope + '»');
+            say('is-ok', 'Отправлено');
             const rows = [];
-            if (parts.summary) rows.push({ key: 'Отправлено', value: parts.summary });
+            rows.push({ key: 'Почта', value: to || 'E-mail договора', mono: true });
+            if (parts.summary) rows.push({ key: 'Содержимое', value: parts.summary });
             if (parts.mail) {
                 rows.push({ key: 'Письмо', value: parts.mail, mono: parts.mail.indexOf('@') >= 0, state: 'ok' });
             }
@@ -10212,7 +10221,9 @@
             }
             if (parts.extra) rows.push({ key: 'ERP', value: parts.extra });
             setRows(rows);
-            showLink(pid);
+            // Успех не требует действий оператора: ссылка на обращение только
+            // занимала место. Она остаётся там, где нужна — при сбое.
+            showLink('');
             busy = false;
             lock(false);
         });
